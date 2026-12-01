@@ -4,7 +4,7 @@
 
 This checkout has an ignored Python echo fixture in `.cache/mtls-mcp-echo` and a generator in `.cache/mtls-full-demo`. OpenSSL is used to prepare short-lived test certificates, then Python's standard library serves the fixture. It uses a separate CA and leaf identities from the OpenCode ingress so the backend's MCP identity alone cannot authenticate to OpenCode. Keep the fixture and its generated private keys on the test machine.
 
-The local `opencode-mtls-loopback-fixture.zip` distribution contains the scripts. To use the commands below on a separate host, extract it under that host's `.cache` directory. The generator creates the certificates and configuration on that host.
+The local `opencode-mtls-loopback-fixture.zip` distribution contains the scripts. Extract it under the test host's `.cache` directory so `mtls-mcp-echo` and `mtls-full-demo` remain siblings. The generator creates the certificates and configuration on that host. The scripts use the Python 3 standard library on Windows and Linux. On Linux, use `python3` and OpenSSL on `PATH` or pass `--openssl /absolute/path/to/openssl`.
 
 From the checkout root in PowerShell, generate the ready configurations and start the echo server:
 
@@ -82,7 +82,7 @@ Use both the ready fixture and any separate identity provider required by your d
 ## Checks to run
 
 - Root `bun run check` covers lint and TypeScript package checks. Run the scoped package tests from their usual directories. Loopback tests require localhost sockets.
-- Core `bun run test test/mcp` covers the normal protocols, OAuth and transport integration. The certificate-only Python fixture can also be tested with `python .cache/mtls-mcp-echo/echo.py --self-test`.
+- Core `bun run test test/mcp` covers the normal protocols, OAuth and transport integration. Install OpenSSL 3.x for these Bun test fixtures. The certificate-only Python fixture can also be tested with `python .cache/mtls-mcp-echo/echo.py --self-test`.
 - After generating the test credentials, run `python .cache/mtls-full-demo/verify.py C:\path\to\opencode.exe` to check the packaged CLI and both TLS hops without a model. Add `--with-model` to include a deterministic local OpenAI-compatible SSE stub. This exercises normal session execution, a real `tools/call` to the echo over mTLS, and the echoed value in the packaged CLI output. Both modes start their own loopback listeners on available ports.
 - Server `bun run test test/mtls.test.ts` exercises native TLS before dispatch. The CLI backend transport suite covers certificate-bearing HTTPS, SSE and sockets through the real native listener.
 - Run the Rust package's cargo wrapper from `packages/cli-rs`. On a Windows host where native dependency checkout paths exceed the OS limit, shorten the Cargo root. The Rust version is pinned in `rust-toolchain.toml`.

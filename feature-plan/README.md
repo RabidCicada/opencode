@@ -12,6 +12,8 @@ This folder records the implementation and reimplementation decisions for opt-in
 6. [Verification and manual testing](06-verification-and-manual-testing.md) lists the tested paths, local two-hop run and manual checks.
 7. [GitHub feature request body](github-feature-request.md) is ready to paste into an upstream issue. It describes independently reviewable changes and decisions to revisit with maintainers.
 
+8. [Linux setup and verification](07-linux.md) gives Linux commands for the server, clients, and the two-hop test fixture.
+
 ## Which files the operator supplies
 
 Ordinary OpenCode configuration still describes MCP servers and models. The private file selected with `OPENCODE_TLS_CONFIG` describes certificate use. All certificate paths are relative to the private manifest, and the manifest can be divided by role across processes:

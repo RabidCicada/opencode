@@ -38,6 +38,7 @@ import { Flag } from "../flag.js"
 import { Form } from "../form.js"
 import { Integration } from "../integration.js"
 import { KV } from "../kv.js"
+import { ClientTlsEndpoint } from "../effect/client-tls/endpoint.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Location } from "../location.js"
 import { Hash } from "@opencode/util/hash"
@@ -47,7 +48,7 @@ import type { McpClient } from "./client.js"
 import { EventStreamRejectedError, EventStreamTerminatedError, reopen } from "./event-stream.js"
 import { canonicalJson } from "../util/canonical-json.js"
 import { McpConnection } from "./connection.js"
-import type { McpError } from "./errors.js"
+import { McpError } from "./errors.js"
 import { McpPool } from "./pool.js"
 import { McpResilience } from "./resilience.js"
 import { McpTarget } from "./target.js"
@@ -529,6 +530,7 @@ export const layer = (options?: Options) =>
       const integration = yield* Integration.Service
       const credentials = yield* Credential.Service
       const fetch = yield* FetchHttpClient.Fetch
+      const tlsProfiles = yield* ClientTlsEndpoint.Service
       const pool = yield* McpPool.Service
       const kv = yield* KV.Service
       const resilient = yield* Flag.enabled("mcp_resilience")
@@ -688,6 +690,7 @@ export const layer = (options?: Options) =>
                   const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
                   return yield* McpOAuth.authorize({ name, target, integrationID, methodID }).pipe(
                     Effect.provideService(Credential.Service, credentials),
+                    Effect.provideService(ClientTlsEndpoint.Service, tlsProfiles),
                     Effect.provideService(FetchHttpClient.Fetch, fetch),
                   )
                 }),
@@ -730,6 +733,7 @@ export const layer = (options?: Options) =>
         const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
         return yield* McpOAuth.connectProvider({ server: name, target, credential }).pipe(
           Effect.provideService(Credential.Service, credentials),
+          Effect.provideService(ClientTlsEndpoint.Service, tlsProfiles),
           Effect.provideService(FetchHttpClient.Fetch, fetch),
         )
       })
@@ -757,6 +761,7 @@ export const layer = (options?: Options) =>
                 ? McpPool.catalogKey({
                     config: entry.config,
                     credential: credentialID,
+                    tls: remoteTarget(entry)?.tls?.fingerprint,
                     clientInfo: options?.clientInfo,
                     skills,
                   })
@@ -772,7 +777,7 @@ export const layer = (options?: Options) =>
       })
 
       const load = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
-        if (entry.config.disabled || !resilient) return
+        if (entry.config.disabled || !resilient || Result.isFailure(entry.target)) return
         const credential = yield* selectCredential(entry)
         for (const key of yield* savedKeys(entry, credential?.id)) {
           const saved = Option.getOrUndefined(McpResilience.decodeSaved(yield* kv.get(key)))
@@ -921,7 +926,7 @@ export const layer = (options?: Options) =>
           }),
       }
 
-      const makeEntry = (name: ServerName, config: Mcp.ServerConfig, started: number): ServerEntry => {
+      const makeEntry = Effect.fnUntraced(function* (name: ServerName, config: Mcp.ServerConfig, started: number) {
         // Local servers run on this Location's execution plane, so only Locations on the host share them.
         const pooled =
           config.pool === true &&
@@ -1014,7 +1019,12 @@ export const layer = (options?: Options) =>
                   if (spec.target.type === "remote") {
                     const credential = yield* selectCredential(entry)
                     return {
-                      key: McpPool.key({ ...spec, config: spec.target.config, credential: credential?.id }),
+                      key: McpPool.key({
+                        ...spec,
+                        config: spec.target.config,
+                        credential: credential?.id,
+                        tls: spec.target.tls?.fingerprint,
+                      }),
                       authProvider: connectProvider(name, entry, credential),
                     }
                   }
@@ -1031,7 +1041,15 @@ export const layer = (options?: Options) =>
                 }),
               })
             : McpConnection.make({ ...base, spec, endpointLoads: pool.endpointLoads })
-        const target = McpTarget.parse(name, config)
+        const target = yield* Effect.gen(function* () {
+          const parsed = yield* Effect.fromResult(McpTarget.parse(name, config))
+          if (parsed.type === "local") return parsed
+          const tls = yield* tlsProfiles
+            .resolve(name, parsed.url)
+            .pipe(Effect.mapError((error) => new McpError.InvalidConfigError({ server: name, message: error.message })))
+          if (!tls) return parsed
+          return { ...parsed, tls }
+        }).pipe(Effect.result)
         const entry: ServerEntry = {
           config,
           target,
@@ -1048,7 +1066,7 @@ export const layer = (options?: Options) =>
               }),
         }
         return entry
-      }
+      })
 
       // MCP.tools() runs every step and the tool registry compares tools by identity, so tag the
       // connection's list once per listing instead of on every read.
@@ -1099,9 +1117,9 @@ export const layer = (options?: Options) =>
       })
 
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
+        const entry = yield* makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         const previous = entries.get(name)
         if (previous) yield* disposeServer(name, previous)
-        const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         entries.set(name, entry)
         yield* Effect.gen(function* () {
           yield* register(name, entry)
@@ -1232,11 +1250,12 @@ export const layer = (options?: Options) =>
       const reconcile = Effect.fnUntraced(function* () {
         const servers = state.get()
         if (!booted) {
-          booted = true
           const started = yield* Clock.currentTimeMillis
-          for (const [name, server] of servers) {
-            entries.set(name, makeEntry(name, server, started))
-          }
+          const initial = yield* Effect.forEach(servers, ([name, server]) =>
+            Effect.map(makeEntry(name, server, started), (entry) => ({ name, entry })),
+          )
+          for (const item of initial) entries.set(item.name, item.entry)
+          booted = true
           yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
           // Saved tools are available before any connection starts, so the first step need not wait for them.
           yield* Effect.forEach(entries, ([name, entry]) => load(name, entry), {
@@ -1590,6 +1609,7 @@ export function configured(options?: Options) {
       Flag.node,
       KV.node,
       httpFetch,
+      ClientTlsEndpoint.node,
       McpPool.node,
     ],
   })

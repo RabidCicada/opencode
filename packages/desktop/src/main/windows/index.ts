@@ -26,7 +26,7 @@ import {
   wireZoom,
 } from "./appearance"
 import { registerRendererProtocol, setProtocolReporter } from "./protocol"
-import { loadWindow } from "./scheme"
+import { isRendererUrl, loadWindow } from "./scheme"
 import { createWindowRegistry } from "./registry"
 import { windowRecovery } from "./recovery"
 import { createRevealDriver } from "./reveal-machine"
@@ -35,6 +35,7 @@ import { manageWindowState, readWindowState, resolveWindowState, windowStateFile
 import { refreshTaskbarBadge, setTaskbarBadge } from "./taskbar-badge"
 import { setTaskbarProgress } from "./taskbar-progress"
 import { allowRendererPermissions, wireNavigationPolicy, wireRendererHeaders } from "./security"
+import { wireClientCertificates } from "./client-certificates"
 
 const revealDrivers = new WeakMap<BrowserWindow, ReturnType<typeof createRevealDriver>>()
 
@@ -163,6 +164,7 @@ export const mainWindows = Effect.fn("Window.make")(function* (input: {
     // The early window was secured and loaded when it was created.
     if (!early) {
       allowRendererPermissions(win)
+      wireClientCertificates(app, win, isRendererUrl)
       wireNavigationPolicy(win, (url) => runFork(openExternalURL(url)))
       wireRendererHeaders(win)
       manageWindowState(win, stateFile, state, displays)

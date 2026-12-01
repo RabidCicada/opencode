@@ -112,6 +112,26 @@ pub async fn probe(transport: &dyn Transport, registration: &Registration, timeo
     }
 }
 
+/// A live HTTPS owner must authenticate before discovery can replace it or choose another server.
+pub(crate) async fn probe_registered(
+    transport: &dyn Transport,
+    registration: &Registration,
+    timeout: Duration,
+) -> Result<Probe, String> {
+    let result = probe(transport, registration, timeout).await;
+    if !result.service.as_ref().is_some_and(|service| service.compatible)
+        && let Ok(url) = opencode_api::js::parse_url(&registration.url)
+        && url.scheme() == "https"
+        && crate::stop::running(registration.pid)
+    {
+        return Err(format!(
+            "Could not verify the running HTTPS background service at {}. Check its TLS profile and service credentials.",
+            url.origin().ascii_serialization()
+        ));
+    }
+    Ok(result)
+}
+
 struct Answer {
     status: u16,
     info: Option<(String, u32)>,
@@ -120,10 +140,14 @@ struct Answer {
 async fn answer(transport: &dyn Transport, endpoint: &Endpoint) -> Option<Answer> {
     // `new URL("/api/info", url)`: the absolute path replaces any path on the registered URL.
     let url = opencode_api::js::join_url(&opencode_api::js::parse_url(&endpoint.url).ok()?, "/api/info").ok()?;
+    let secure = url.scheme() == "https";
     let headers =
         endpoint.auth.iter().map(|auth| ("authorization".to_owned(), format!("Basic {}", auth.token()))).collect();
     let response = transport.send(Request { method: "GET", url, headers, body: None }).await.ok()?;
     let status = response.status;
+    if secure && matches!(status, 401 | 403) {
+        return None;
+    }
     if status == 404 {
         return Some(Answer { status, info: None });
     }

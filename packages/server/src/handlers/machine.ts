@@ -57,6 +57,10 @@ export const Watch = Context.Reference<(sockets: WebSocketServer) => void>("@ope
   defaultValue: () => () => {},
 })
 
+export const RequireMachineTLS = Context.Reference<boolean>("@opencode/MachineLink/RequireTLS", {
+  defaultValue: () => false,
+})
+
 const baseConfigMachinesEnabled = Effect.gen(function* () {
   const global = yield* Global.Service
   const locations = yield* LocationServiceMap.Service
@@ -330,16 +334,20 @@ export const makeMachine = Effect.gen(function* () {
     if (yield* enabled) return
     return yield* new ForbiddenError({ message: "Machines are disabled; enable experimental.machines" })
   })
-  const iroh = yield* Effect.cached(
-    Iroh.listen(enabled).pipe(
-      Effect.tapError((error) =>
-        Effect.logWarning("Machines connect over WebSockets only: Iroh is unavailable", error),
-      ),
-      Effect.option,
-      Scope.provide(yield* Effect.scope),
-      Effect.provide(yield* Effect.context<Machines.Service | Identity.Service>()),
-    ),
-  )
+  // Iroh's socket is independent of the HTTP listener. A strict TLS listener requires machines to use WSS.
+  const strictTLS = yield* RequireMachineTLS
+  const iroh = strictTLS
+    ? Effect.succeed(Option.none())
+    : yield* Effect.cached(
+        Iroh.listen(enabled).pipe(
+          Effect.tapError((error) =>
+            Effect.logWarning("Machines connect over WebSockets only: Iroh is unavailable", error),
+          ),
+          Effect.option,
+          Scope.provide(yield* Effect.scope),
+          Effect.provide(yield* Effect.context<Machines.Service | Identity.Service>()),
+        ),
+      )
   yield* Effect.forkScoped(
     Effect.gen(function* () {
       // The list first: reading the flag starts the configuration's Location, which an idle server has not done.
@@ -357,6 +365,12 @@ export const makeMachine = Effect.gen(function* () {
     }),
     add: Effect.fn("MachineHandler.add")(function* (payload: Machine.AddPayload) {
       yield* requireEnabled
+      if (strictTLS && payload.reach.some((entry) => URL.parse(entry.url)?.protocol !== "wss:"))
+        return yield* new InvalidRequestError({
+          message: "The mTLS listener requires WSS machine addresses",
+          kind: "invalid_reach",
+          field: "reach",
+        })
       const id = yield* machines.add(payload.name).pipe(
         Effect.catchTag("Machines.AlreadyExists", (error) => Effect.succeed(error.machine)),
         Effect.catchTag("Machines.InvalidName", (error) =>

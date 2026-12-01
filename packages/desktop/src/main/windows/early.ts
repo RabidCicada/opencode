@@ -16,8 +16,9 @@ import {
 } from "./early-machine"
 import { cancelRendererAssetsServed, registerRendererProtocol } from "./protocol"
 import { persistedWindowIDs } from "./registry"
-import { loadWindow } from "./scheme"
+import { isRendererUrl, loadWindow } from "./scheme"
 import { allowRendererPermissions, wireNavigationPolicy, wireRendererHeaders } from "./security"
+import { wireClientCertificates } from "./client-certificates"
 import {
   manageWindowState,
   readWindowState,
@@ -122,6 +123,7 @@ export function createEarlyWindow() {
   // page needs before its first request is wired here; the IPC port arrives once the layers are up.
   registerRendererProtocol(path.join(root, "../renderer"))
   allowRendererPermissions(win)
+  wireClientCertificates(app, win, isRendererUrl)
   wireNavigationPolicy(win, (url) => dispatch({ type: "external.opened", entry, url }))
   wireRendererHeaders(win)
   loadWindow(win, "index.html")

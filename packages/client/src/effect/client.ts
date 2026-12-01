@@ -1,12 +1,13 @@
 export * as OpenCode from "./client.js"
 
 import { Cause, Context, Effect, Stream } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import { SharedEvents } from "../shared-events.js"
 import { ClientError, OpenCode } from "./generated/index.js"
 import type { EventSubscribeInput } from "./api.js"
 import { RpcClientRuntime } from "./rpc.js"
 import type { RpcCallOptions } from "../promise/rpc.js"
+import type { ClientTransport } from "../transport.js"
 
 type EventType = NonNullable<EventSubscribeInput["types"]>[number]
 
@@ -14,15 +15,26 @@ const CurrentHeaders = Context.Reference<RpcCallOptions["headers"]>("@opencode/c
   defaultValue: () => undefined,
 })
 
-export const make = Effect.fn("OpenCode.make")(function* (options?: { readonly baseUrl?: URL | string }) {
-  const httpClient = yield* HttpClient.HttpClient
+export const make = Effect.fn("OpenCode.make")(function* (options?: {
+  readonly baseUrl?: URL | string
+  readonly headers?: HeadersInit
+  readonly transport?: ClientTransport
+}) {
+  const fetch = options?.transport?.fetch
+  const httpClient = fetch
+    ? HttpClient.transformResponse(
+        yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer)),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      )
+    : yield* HttpClient.HttpClient
   const raw = yield* OpenCode.make(options).pipe(
     Effect.provideService(
       HttpClient.HttpClient,
       HttpClient.mapRequestEffect(httpClient, (request) =>
-        Effect.map(CurrentHeaders, (headers) =>
-          headers ? HttpClientRequest.setHeaders(request, new Headers(headers)) : request,
-        ),
+        Effect.map(CurrentHeaders, (headers) => {
+          const base = options?.headers ? HttpClientRequest.setHeaders(request, new Headers(options.headers)) : request
+          return headers ? HttpClientRequest.setHeaders(base, new Headers(headers)) : base
+        }),
       ),
     ),
   )

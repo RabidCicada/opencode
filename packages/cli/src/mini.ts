@@ -1,5 +1,5 @@
-import { Service, type Endpoint } from "@opencode/client/effect/service"
-import { ClientError, OpenCode, type OpenCodeClient } from "@opencode/client/promise"
+import type { Endpoint } from "@opencode/client/effect/service"
+import { ClientError, type OpenCodeClient } from "@opencode/client/promise"
 import type { MiniFrontendInput } from "@opencode/tui/mini"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { setTimeout } from "node:timers/promises"
@@ -7,6 +7,7 @@ import { readStdin } from "./util/io"
 import { createMiniHost, INTERACTIVE_INPUT_ERROR, usingInteractiveStdin } from "./mini-host"
 import { parseSessionTargetModel, resolveSessionTarget, type SessionTargetPreparation } from "./session-target"
 import { Env } from "./env"
+import { ServerConnection } from "./services/server-connection"
 
 export type MiniCommandInput = {
   server: {
@@ -137,13 +138,8 @@ export async function runMini(input: MiniCommandInput) {
 
 /** @internal Exported for CLI boundary tests. */
 export function createMiniConnection(input: MiniCommandInput["server"]) {
-  const make = (endpoint: Endpoint) =>
-    OpenCode.make({
-      baseUrl: endpoint.url,
-      headers: Service.headers(endpoint),
-      // Session waits can remain idle until background work finishes.
-      fetch: noTimeoutFetch,
-    })
+  // Session waits can remain idle until background work finishes.
+  const make = (endpoint: Endpoint) => ServerConnection.client(endpoint, noTimeoutFetch)
   const reconnect = input.reconnect
   return {
     sdk: make(input.endpoint),

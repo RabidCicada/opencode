@@ -2,6 +2,7 @@ export * as McpTarget from "./target.js"
 
 import type { Mcp } from "@opencode/schema/mcp"
 import { Result } from "effect"
+import type { ClientTlsEndpoint } from "../effect/client-tls/endpoint.js"
 import { McpError } from "./errors.js"
 
 export interface Local {
@@ -17,6 +18,7 @@ export interface Remote {
   readonly url: URL
   readonly redirect: URL | undefined
   readonly metadata: URL | undefined
+  readonly tls?: ClientTlsEndpoint.Resolved
 }
 
 /** A server's config with the parts that must parse already parsed, so nothing past here meets a raw URL or command. */

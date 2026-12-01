@@ -14,7 +14,11 @@ const handler = Effect.fn("cli.debug.heap-dump")(function* (
 ) {
   const server = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
   const endpoint = yield* running(Option.getOrUndefined(server))
-  const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
+  const client = OpenCode.make({
+    baseUrl: endpoint.url,
+    headers: Service.headers(endpoint),
+    transport: endpoint.transport,
+  })
   // The server writes the file, so a relative directory resolves against this shell. An absolute one passes through
   // untouched, which keeps a POSIX path for a remote server intact on Windows.
   const directory = Option.match(input.directory, {
@@ -55,7 +59,7 @@ export default Runtime.handler(Commands.commands.debug.commands["heap-dump"], (i
 // replace, or restart the background service.
 const running = Effect.fnUntraced(function* (server: string | undefined) {
   if (server !== undefined) return (yield* ServerConnection.resolve({ server })).endpoint
-  const endpoint = yield* Service.discover({ file: yield* ServiceConfig.registrationFile() })
+  const endpoint = yield* Service.discover(yield* ServiceConfig.options())
   if (endpoint) return endpoint
   return yield* Effect.fail(
     new Error("No background server is running. Pass --server <url> to capture a server started another way."),

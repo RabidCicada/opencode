@@ -7,6 +7,7 @@ import { randomBytes } from "crypto"
 import path from "path"
 import { selfCommand } from "../util/process"
 import { RemoteTunnel } from "./remote-tunnel"
+import { makeBackendTransportResolver } from "./backend-transport"
 
 // The CLI's service configuration file, plus the Service.EnsureOptions binding that
 // points the client package's service operations at this CLI: which
@@ -148,11 +149,15 @@ export const registrationFile = Effect.fnUntraced(function* () {
 })
 
 export const options = Effect.fnUntraced(function* (input: { readonly checkVersion?: boolean } = {}) {
+  const env = processEnv((yield* read()).env)
+  const selected = env?.OPENCODE_TLS_CONFIG ?? process.env.OPENCODE_TLS_CONFIG
+  const tlsFile = selected === undefined ? undefined : path.resolve(selected)
   return {
     file: yield* registrationFile(),
     version: input.checkVersion ? OPENCODE_VERSION : undefined,
-    env: processEnv((yield* read()).env),
+    env: tlsFile === undefined ? env : { ...env, OPENCODE_TLS_CONFIG: tlsFile },
     command: [...selfCommand(), "serve", "--service"],
+    resolveTransport: makeBackendTransportResolver(tlsFile),
   }
 })
 
@@ -273,7 +278,24 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
       if (value !== "true" && value !== "false") throw new Error("Remote must be true or false")
       const stopOptions = yield* options()
       // A tunnel that cannot be created leaves remote access off instead of a service that keeps retrying.
-      if (value === "true") yield* RemoteTunnel.ensure()
+      if (value === "true") {
+        const tlsFile = stopOptions.env?.OPENCODE_TLS_CONFIG
+        if (tlsFile !== undefined) {
+          const manifest = yield* Effect.tryPromise({
+            try: async () => {
+              const { TlsConfig } = await import("@opencode/util/tls-config")
+              return TlsConfig.load(tlsFile)
+            },
+            catch: (cause) =>
+              cause instanceof Error ? cause : new Error("Could not read the mTLS listener configuration"),
+          })
+          if (manifest?.manifest.listen)
+            return yield* Effect.fail(
+              new Error("Native mTLS and OpenTunnel cannot be used on the same managed service"),
+            )
+        }
+        yield* RemoteTunnel.ensure()
+      }
       yield* Service.stop(stopOptions)
       if (value === "true") {
         yield* remote()

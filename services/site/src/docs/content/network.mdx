@@ -124,6 +124,50 @@ Every model request of that provider presents the certificate: chat, compaction,
 with `tls` uses HTTP instead of WebSockets. Tools such as webfetch, remote MCP servers and plugin installs don't present
 it.
 
+## Mutual TLS for OpenCode connections
+
+Set `OPENCODE_TLS_CONFIG` to a private JSON file to configure native mutual TLS. The `listen` entry makes `opencode serve`
+require a verified client certificate. The `backend` map gives native OpenCode clients an identity for the selected
+HTTPS server URL. The listener still enforces OpenCode application authorization after the handshake.
+
+```json title="tls.json"
+{
+  "listen": {
+    "url": "https://127.0.0.1:4843",
+    "cert_file": "certs/server.pem",
+    "key_file": "certs/server.key",
+    "client_ca_file": "certs/client-ca.pem"
+  },
+  "profiles": {
+    "operator": {
+      "cert_file": "certs/operator.pem",
+      "key_file": "certs/operator.key",
+      "ca_file": "certs/server-ca.pem"
+    }
+  },
+  "backend": {
+    "https://127.0.0.1:4843": "operator"
+  }
+}
+```
+
+Paths are relative to the manifest. Set `passphrase_env` to a process environment variable name for a PEM key that
+needs a passphrase. The listener's advertised host must match a certificate SAN. If you pass `--port` to `serve`, it
+must match the advertised HTTPS port. To configure just a client, use a manifest with its `profiles` and `backend`
+entries. Run the client with `--server https://127.0.0.1:4843` and its existing application credentials.
+
+For the managed service, set the manifest's absolute path with `opencode service set env OPENCODE_TLS_CONFIG <path>`
+and use a fixed listener port. Native TLS ingress uses direct HTTPS, so disable OpenTunnel access before enabling it.
+Restart the processes that use the manifest after rotating the certificates or changing the configuration.
+
+For web access, trust the server CA and install a client identity in your browser or operating system, then open the
+HTTPS server URL directly. An Electron launch can use a `desktop` manifest map from each approved HTTPS origin to the
+SHA-256 fingerprint of its installed client certificate. The native Rust CLI's PEM transport requires an unencrypted
+private key.
+
+Use separate [MCP TLS bindings](/mcp-servers#mutual-tls) for requests from the OpenCode backend to a remote MCP
+server or authorization service.
+
 ## Foreground
 
 `--standalone` and `serve` use the environment of their own process. `opencode service set env` does not configure these

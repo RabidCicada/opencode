@@ -19,6 +19,8 @@ import { ConfigPolicyPlugin } from "@opencode/core/config/plugin/policy"
 import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { ConfigObservers } from "@opencode/core/config/plugin/observers"
 import { Credential } from "@opencode/core/credential"
+import { ClientTlsEndpoint } from "@opencode/core/effect/client-tls/endpoint"
+import { LayerNode } from "@opencode/util/effect/layer-node"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
@@ -33,6 +35,8 @@ import { Session } from "@opencode/core/session"
 import { Skill } from "@opencode/core/skill"
 import { WebSearch } from "@opencode/core/websearch"
 import { withEnv } from "../fixture/env"
+import { tlsCertificates } from "../fixture/tls"
+import { tmpdirScoped } from "../fixture/tmpdir"
 import { drain } from "../lib/clock"
 import { eventually } from "../lib/eventually"
 import { testEffect } from "../lib/effect"
@@ -82,12 +86,13 @@ const inProcess = (server: { fetch: (request: Request) => Response | Promise<Res
     ),
   )
 
-function consoleServer(orgID: string | null | undefined, unavailable = false) {
+function consoleServer(orgID: string | null | undefined, unavailable = false, tls?: Bun.TLSOptions) {
   const config: { authorization: string | null; orgID: string | null }[] = []
   const requests: string[] = []
   const agents: (string | null)[] = []
   const server = Bun.serve({
     port: 0,
+    ...(tls ? { tls, hostname: "127.0.0.1" } : {}),
     fetch: async (request) => {
       const path = new URL(request.url).pathname
       requests.push(path)
@@ -146,6 +151,58 @@ const cost = (input: number, output = 0) => [
 ]
 
 describe("OpencodePlugin", () => {
+  it.live("uses the configured client certificate for device login and authenticated Console config", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const tls = yield* tlsCertificates(directory.path)
+      const console = yield* Effect.acquireRelease(
+        Effect.sync(() => consoleServer(undefined, false, tls)),
+        ({ server }) => Effect.promise(() => server.stop(true)),
+      )
+      const manifest = `${directory.path}/tls.json`
+      yield* Effect.promise(() =>
+        Bun.write(
+          manifest,
+          JSON.stringify({
+            profiles: {
+              console: { cert_file: tls.files.client, key_file: tls.files.clientKey, ca_file: tls.files.ca },
+            },
+            outbound: { [console.server.url.origin]: "console" },
+          }),
+        ),
+      )
+      yield* withEnv({ OPENCODE_TLS_CONFIG: manifest }, () =>
+        Effect.gen(function* () {
+          yield* addPlugin()
+          const integrations = yield* Integration.Service
+          const integrationID = Integration.ID.make("opencode")
+          const attempt = yield* integrations.oauth.connect({
+            integrationID,
+            methodID: Integration.MethodID.make("device"),
+            answer: { server: console.server.url.origin },
+          })
+          expect(attempt.url).toBe(`${console.server.url.origin}/device?user_code=user`)
+          yield* eventually(
+            integrations.oauth.status({ integrationID, attemptID: attempt.attemptID }),
+            (status) => status.status === "complete",
+          )
+          const config = yield* Config.Service
+          yield* eventually(consoleDocument(config), Boolean)
+          expect(console.requests).toEqual(
+            expect.arrayContaining([
+              "/auth/device/code",
+              "/auth/device/token",
+              "/api/user",
+              "/api/orgs",
+              "/api/v2/config",
+            ]),
+          )
+          expect(console.config).toContainEqual({ authorization: "Bearer access", orgID: "org-a" })
+        }).pipe(Effect.provide(LayerNode.compile(ClientTlsEndpoint.node))),
+      )
+    }),
+  )
+
   it.effect("registers account and service account methods", () =>
     Effect.gen(function* () {
       yield* addPlugin()

@@ -1,6 +1,5 @@
 import { Effect } from "effect"
-import { OpenCode, type IntegrationInfo, type IntegrationMethod, type OpenCodeClient } from "@opencode/client"
-import { Service } from "@opencode/client/effect/service"
+import type { IntegrationInfo, IntegrationMethod, OpenCodeClient } from "@opencode/client"
 import { ServerConnection } from "../../../services/server-connection"
 import { waitForPlugins } from "../../../services/plugin-startup"
 
@@ -8,7 +7,7 @@ export const location = { directory: process.cwd() }
 
 export const createClient = Effect.fn("cli.auth.client")(function* (input: ServerConnection.Args = {}) {
   const server = yield* ServerConnection.resolve(input)
-  return OpenCode.make({ baseUrl: server.endpoint.url, headers: Service.headers(server.endpoint) })
+  return ServerConnection.client(server.endpoint)
 })
 
 export function request<A>(run: (signal: AbortSignal) => Promise<A>) {

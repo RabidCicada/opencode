@@ -15,7 +15,7 @@ import { isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
-import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HttpMiddleware, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { NetAddress } from "effect/net"
 import { createServer } from "node:http"
 import { ServerAuth } from "./auth"
@@ -27,12 +27,13 @@ import { RequestSite } from "./request-site"
 import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
-import type { ServerOptions } from "./options"
+import type { ServerOptions, TlsListenerOptions } from "./options"
 
 export interface Lifecycle<E = never, R = never> {
   readonly onListen: (
     address: NetAddress.SocketAddress,
     shutdown: Effect.Effect<void>,
+    url: string,
   ) => Effect.Effect<Effect.Effect<void>, E, R>
 }
 
@@ -61,17 +62,25 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const password = options.password
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
   const hostname = options.hostname ?? "127.0.0.1"
-  const port = Option.fromNullishOr(options.port)
+  const advertised = options.tls ? URL.parse(options.tls.url) : undefined
+  if (options.tls && (!advertised || advertised.protocol !== "https:" || advertised.href !== `${advertised.origin}/`))
+    return yield* Effect.fail(new Error("The mTLS listener requires an HTTPS origin URL"))
+  const tlsPort = advertised ? Number(advertised.port || 443) : undefined
+  if (tlsPort !== undefined && options.port !== undefined && tlsPort !== options.port)
+    return yield* Effect.fail(new Error("The mTLS listener URL port must match the server port"))
+  const port = Option.fromNullishOr(options.port ?? tlsPort)
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
-  const bound = yield* listen({ hostname, port })
+  const bound = yield* listen({ hostname, port, tls: options.tls })
+  if (advertised && tlsPort === 0 && NetAddress.isInetAddress(bound.http.address))
+    advertised.port = String(bound.http.address.port)
+  const url = advertised?.origin ?? HttpServer.formatAddress(bound.http.address)
   const localURLs = () => {
-    const address = bound.server.address()
-    if (address === null || typeof address === "string") return []
-    const host = address.family === "IPv6" ? `[${address.address}]` : address.address
-    return ServerInfo.connectionURLs(`http://${host}:${address.port}`, hostname)
+    if (bound.server.address() === null) return []
+    // Address enumeration would advertise aliases that need separate certificate SANs.
+    return advertised ? [url] : ServerInfo.connectionURLs(url, hostname)
   }
-  const urls = () => [...localURLs(), ...(remoteURLs?.() ?? [])]
+  const urls = () => (advertised ? localURLs() : [...localURLs(), ...(remoteURLs?.() ?? [])])
   const application = yield* Ref.make(Option.none<App>())
   // Off until the routes are up, which is when the flag can be read.
   const machinesFlag = yield* Ref.make(Effect.succeed(false))
@@ -83,6 +92,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     options.app?.version ?? "unknown",
     urls,
     Global.Path.tmp,
+    advertised !== undefined,
   )
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
   yield* bound.http
@@ -96,7 +106,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     )
     .pipe(Effect.provide(NodeHttpServer.layerHttpServices), withoutParentSpan)
   if (lifecycle)
-    yield* lifecycle.onListen(bound.http.address, shutdown.open.pipe(Effect.asVoid)).pipe(
+    yield* lifecycle.onListen(bound.http.address, shutdown.open.pipe(Effect.asVoid), url).pipe(
       Effect.flatMap((cleanup) =>
         Effect.addFinalizer(() => Scope.close(bound.scope, Exit.void).pipe(Effect.andThen(cleanup))),
       ),
@@ -146,6 +156,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     const bus = Context.get(context, Bus.Service)
     return {
       address: bound.http.address,
+      url,
       shutdown: shutdown.await,
       updateAvailable: (version: string) =>
         bus.publish(InstallationEvent.UpdateAvailable, { version }).pipe(Effect.asVoid),
@@ -172,8 +183,12 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   return yield* Effect.raceFirst(boot, shutdown.await.pipe(Effect.andThen(Effect.interrupt)))
 })
 
-function listen(options: { readonly hostname: string; readonly port: Option.Option<number> }) {
-  if (Option.isSome(options.port)) return bind(options.hostname, options.port.value)
+function listen(options: {
+  readonly hostname: string
+  readonly port: Option.Option<number>
+  readonly tls?: TlsListenerOptions
+}) {
+  if (Option.isSome(options.port)) return bind(options.hostname, options.port.value, options.tls)
   const next = (port: number): ReturnType<typeof bind> =>
     bind(options.hostname, port).pipe(
       Effect.catch((error) => (port < 65_535 && addressInUse(error) ? next(port + 1) : Effect.fail(error))),
@@ -181,11 +196,11 @@ function listen(options: { readonly hostname: string; readonly port: Option.Opti
   return next(4096)
 }
 
-function bind(hostname: string, port: number) {
+function bind(hostname: string, port: number, tls?: TlsListenerOptions) {
   return Effect.gen(function* () {
+    const server = yield* tls ? secureServer(tls) : Effect.sync(() => createServer())
     const parentScope = yield* Scope.Scope
     const serverScope = yield* Scope.fork(parentScope)
-    const server = createServer()
     return yield* Effect.gen(function* () {
       const http = yield* NodeHttpServer.make(() => server, { port, host: hostname })
       yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()))
@@ -196,6 +211,25 @@ function bind(hostname: string, port: number) {
     )
   })
 }
+
+const secureServer = (options: TlsListenerOptions) =>
+  Effect.tryPromise({
+    try: async () => {
+      if (!options.cert.trim() || !options.key.trim() || !options.ca.trim())
+        throw new Error("Missing listener TLS material")
+      const https = await import("node:https")
+      return https.createServer({
+        cert: options.cert,
+        key: options.key,
+        ca: options.ca,
+        passphrase: options.passphrase,
+        requestCert: true,
+        rejectUnauthorized: true,
+        minVersion: "TLSv1.2",
+      })
+    },
+    catch: () => new Error("Could not initialize the mTLS listener certificate, key, or client CA"),
+  })
 
 function addressInUse(error: unknown) {
   if (typeof error !== "object" || error === null || !("cause" in error)) return false
@@ -211,8 +245,9 @@ function dispatch(
   version: string,
   urls: () => ReadonlyArray<string>,
   tmp: string,
+  secureCookies: boolean,
 ): App {
-  const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode" })
+  const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode", secureCookies })
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
     const url = new URL(request.url, "http://localhost")

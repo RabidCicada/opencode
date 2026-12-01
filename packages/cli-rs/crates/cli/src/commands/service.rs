@@ -33,7 +33,7 @@ pub fn run(_context: &Context, args: &ServiceArgs) -> error::Result<()> {
             print(&(block_on(local.restart())?? + "\n"))
         }
         ServiceCommand::Status => {
-            let found = block_on(local.discover())?;
+            let found = block_on(local.discover())??;
             print(&(found.map_or("stopped".into(), |found| found.service.endpoint.url) + "\n"))
         }
         ServiceCommand::Stop => block_on(local.stop())?,
@@ -88,8 +88,18 @@ impl Local {
     }
 
     /// The ready service this client would use (`Service.discover` without a version).
-    pub async fn discover(&self) -> Option<Found> {
-        discover::discover(self.transport.as_ref(), &self.paths, self.env.channel.as_deref()).await.ok()
+    pub async fn discover(&self) -> error::Result<Option<Found>> {
+        match discover::discover(self.transport.as_ref(), &self.paths, self.env.channel.as_deref()).await {
+            Ok(found) => Ok(Some(found)),
+            Err(missing) => {
+                if missing.protected
+                    && let Some(reason) = missing.reason
+                {
+                    return Err(error::Error::msg(reason));
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// A ready service, started quietly when none runs (`Service.ensure`).

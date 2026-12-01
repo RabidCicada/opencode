@@ -7,9 +7,9 @@ import { Global } from "@opencode/util/global"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
 import { AppProcess } from "@opencode/util/process"
 import { randomBytes, randomUUID } from "node:crypto"
+import path from "node:path"
 import { Effect, Option, Redacted, Schema } from "effect"
 import { PersistentPty } from "@opencode/schema/persistent-pty"
-import { HttpServer } from "effect/http"
 import { NetAddress } from "effect/net"
 import { Env } from "./env"
 import { PortOwner } from "./services/port-owner"
@@ -18,6 +18,7 @@ import { RetainedImage } from "./services/retained-image"
 import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
+import { makeBackendTransportResolver } from "./services/backend-transport"
 import { databasePath } from "./database-path"
 
 export type Mode = "default" | "service" | "stdio"
@@ -59,25 +60,52 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           ),
         )
   const global = yield* Global.Service
-  // A sandbox may deny $HOME; the service then keeps the cwd it was launched from.
-  if (options.mode === "service")
-    yield* Effect.try(() => process.chdir(global.home)).pipe(
-      Effect.catch((cause) => Effect.logWarning("failed to change service directory to home", { cause })),
-    )
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const foreground = options.mode === "default"
       const registrationFile = options.mode === "service" ? yield* ServiceConfig.registrationFile() : undefined
       const config = options.mode === "service" ? yield* ServiceConfig.read() : {}
-      const hostname = options.hostname ?? config.hostname ?? "127.0.0.1"
-      const port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
-      const findIncumbent =
-        registrationFile !== undefined && port !== undefined
-          ? Service.incumbent({ file: registrationFile, url: serviceURL(hostname, port) })
-          : undefined
-      if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Desktop can launch the service directly without injecting its saved environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))
+      // Resolve the manifest before the managed process switches to its home directory.
+      const tlsFile = process.env.OPENCODE_TLS_CONFIG
+      if (tlsFile !== undefined && options.mode === "service") process.env.OPENCODE_TLS_CONFIG = path.resolve(tlsFile)
+      const tls =
+        options.mode === "stdio" || tlsFile === undefined
+          ? undefined
+          : yield* Effect.tryPromise({
+              try: async () => {
+                const { TlsConfig } = await import("@opencode/util/tls-config")
+                return TlsConfig.listener(await TlsConfig.load())
+              },
+              catch: (cause) => (cause instanceof Error ? cause : new Error("Could not load the mTLS listener")),
+            })
+      if (tls && config.remote)
+        return yield* Effect.fail(new Error("Disable service remote access before enabling the mTLS listener"))
+      const advertised = tls ? URL.parse(tls.url) : undefined
+      if (advertised?.port === "0" && registrationFile !== undefined)
+        return yield* Effect.fail(new Error("A managed mTLS service requires a fixed listener port"))
+      // A sandbox may deny $HOME; the service then keeps the cwd it was launched from.
+      if (options.mode === "service")
+        yield* Effect.try(() => process.chdir(global.home)).pipe(
+          Effect.catch((cause) => Effect.logWarning("failed to change service directory to home", { cause })),
+        )
+      const hostname = options.hostname ?? config.hostname ?? "127.0.0.1"
+      const port =
+        options.port ?? config.port ?? (options.mode === "service" && !tls ? ServiceConfig.defaultPort() : undefined)
+      const advertisedPort = advertised ? Number(advertised.port || 443) : undefined
+      if (port !== undefined && advertisedPort !== undefined && port !== advertisedPort)
+        return yield* Effect.fail(new Error("The mTLS listener URL port must match the server port"))
+      const expectedURL = advertised?.origin ?? (port === undefined ? undefined : serviceURL(hostname, port))
+      const findIncumbent =
+        registrationFile !== undefined && expectedURL !== undefined
+          ? Service.incumbent({
+              file: registrationFile,
+              url: expectedURL,
+              resolveTransport: makeBackendTransportResolver(),
+            })
+          : undefined
+      if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
         yield* RetainedImage.retain(global.cache, "service")
@@ -107,6 +135,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           },
           hostname,
           port,
+          tls,
           cors: options.cors ?? config.cors,
           password,
           pty: { handoff },
@@ -152,11 +181,12 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         registrationFile === undefined
           ? undefined
           : {
-              onListen: (address, shutdown) =>
+              onListen: (address, shutdown, url) =>
                 Effect.gen(function* () {
                   if (!config.password) yield* ServiceConfig.password(password)
                   return yield* ServiceRegistration.register({
                     address,
+                    url,
                     password,
                     id: instanceID,
                     file: registrationFile,
@@ -181,10 +211,11 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
               const server = yield* launch.pipe(Effect.catchIf(addressInUse, () => Effect.void))
               if (server !== undefined) return server
             }
-            const owner = port === undefined ? undefined : yield* PortOwner.describe(port, hostname)
+            const boundPort = port ?? advertisedPort
+            const owner = boundPort === undefined ? undefined : yield* PortOwner.describe(boundPort, hostname)
             return yield* Effect.fail(
               new Error(
-                `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
+                `Managed service port ${boundPort} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
                   "Configure another port with `opencode service set port <port>` and start the service again.",
                 { cause: error },
               ),
@@ -210,7 +241,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           }),
         )
       }
-      const url = HttpServer.formatAddress(server.address)
+      const url = server.url
       console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
       if (foreground && !environmentPassword) console.log(`server password ${password}`)
       return yield* options.mode === "service"

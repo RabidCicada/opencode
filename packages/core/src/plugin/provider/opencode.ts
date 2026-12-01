@@ -19,6 +19,7 @@ import { ConfigProviderPlugin } from "../../config/plugin/provider.js"
 import { SkillFile } from "../../config/plugin/skill-file.js"
 import { ConsoleAccess } from "../../console-access.js"
 import { Credential } from "../../credential.js"
+import { ClientTlsOutbound } from "../../effect/client-tls/outbound.js"
 import { Flag } from "../../flag.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Integration } from "../../integration.js"
@@ -193,7 +194,9 @@ export const OpencodePlugin = define<
   id: "opencode.provider.opencode",
   effect: Effect.fn(function* (ctx) {
     const disableFree = ["1", "true"].includes(process.env.OPENCODE_DISABLE_FREE_MODELS?.toLowerCase() ?? "")
-    const client = yield* HttpClient.HttpClient
+    const transport = yield* HttpClient.HttpClient
+    const selectTls = yield* ClientTlsOutbound.select()
+    const client = yield* ClientTlsOutbound.httpClient(transport, selectTls)
     // Every request here goes to the Console, which reads the User-Agent to tell which OpenCode a member runs
     // and whether it evaluates the policies it is being sent.
     const http = HttpClient.mapRequest(client, HttpClientRequest.setHeader("User-Agent", App.useragent(ctx.app)))
@@ -345,9 +348,12 @@ export const OpencodePlugin = define<
       function* (connection: ActiveConnection) {
         const credential = connection && (yield* ctx.integration.connection.resolve(connection))
         if (!connection || !credential || credential.type === "external") return yield* watches.sync(undefined)
+        const server = yield* normalizeServer(ConsoleAccess.server(credential))
+        const send = yield* Effect.tryPromise(() => selectTls(new URL(server)))
         yield* watches.sync({
           key: workspaceKey(connection, credential),
-          server: yield* normalizeServer(ConsoleAccess.server(credential)),
+          server,
+          pollOnly: Boolean(send),
           headers: ctx.integration.connection
             .resolve(connection)
             .pipe(

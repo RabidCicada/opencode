@@ -7,6 +7,8 @@ import { isDeepStrictEqual } from "node:util"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { Bus } from "./bus.js"
+import { ClientTlsEndpoint } from "./effect/client-tls/endpoint.js"
+import { ClientTlsOutbound } from "./effect/client-tls/outbound.js"
 import { KV } from "./kv.js"
 
 export interface Auth extends Schema.Schema.Type<typeof Auth> {}
@@ -66,13 +68,16 @@ const requestTimeout = "15 seconds"
 
 export const inspect = Effect.fn("WellKnown.inspect")(function* (origin: string) {
   const url = `${origin.replace(/\/+$/, "")}/.well-known/opencode`
-  const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
-  return yield* http.execute(HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson)).pipe(
-    Effect.flatMap(HttpClientResponse.schemaBodyJson(Manifest)),
-    Effect.timeout(requestTimeout),
-    Effect.mapError((cause) => new Error(`Failed to load wellknown manifest from ${url}`, { cause })),
-  )
-})
+  const client = yield* HttpClient.HttpClient
+  const http = yield* ClientTlsOutbound.httpClient(client)
+  return yield* HttpClient.filterStatusOk(http)
+    .execute(HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson))
+    .pipe(
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(Manifest)),
+      Effect.timeout(requestTimeout),
+      Effect.mapError((cause) => new Error(`Failed to load wellknown manifest from ${url}`, { cause })),
+    )
+}, Effect.scoped)
 
 export const resolve = Effect.fn("WellKnown.resolve")(function* (input: ResolveInput) {
   const manifest = yield* inspect(input.origin)
@@ -92,17 +97,21 @@ const resolveEntry = Effect.fnUntraced(function* (entry: Entry, variables: Reado
   const headers = Object.fromEntries(
     Object.entries(entry.manifest.remote_config.headers ?? {}).map(([key, value]) => [key, substitute(value)]),
   )
-  const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
-  const remote = yield* http
+  const client = yield* HttpClient.HttpClient
+  const http = yield* ClientTlsOutbound.httpClient(client)
+  const remote = yield* HttpClient.filterStatusOk(http)
     .execute(HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson, HttpClientRequest.setHeaders(headers)))
     .pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(Config)),
       Effect.timeout(requestTimeout),
-      Effect.mapError((cause) => new Error(`Failed to load wellknown remote config from ${url}`, { cause })),
+      // The expanded URL may contain a credential substituted from the environment.
+      Effect.mapError(
+        () => new Error(`Failed to load wellknown remote config from ${URL.parse(url)?.origin ?? entry.origin}`),
+      ),
     )
   if (Schema.is(Config)(remote.config)) return [...configs, remote.config]
   return [...configs, remote]
-})
+}, Effect.scoped)
 
 const sourcesKey = "wellknown:sources"
 const Sources = Schema.Array(Schema.String)
@@ -114,6 +123,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const http = yield* HttpClient.HttpClient
+    const tls = yield* ClientTlsEndpoint.Service
     const kv = yield* KV.Service
     const bus = yield* Bus.Service
     const cache = yield* Ref.make(new Map<string, Entry>())
@@ -121,6 +131,7 @@ const layer = Layer.effect(
     const loadEntry = Effect.fn("WellKnown.loadEntry")(function* (origin: string) {
       const manifest = yield* inspect(origin).pipe(
         Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provideService(ClientTlsEndpoint.Service, tls),
         Effect.tap((manifest) => kv.set(manifestKey(origin), manifest)),
         // An unreachable source keeps its last manifest so its remote config still loads after a restart.
         Effect.catch((error) =>
@@ -212,7 +223,10 @@ const layer = Layer.effect(
         (effect, _value) => lock.withPermit(effect),
       ),
       resolve: Effect.fn("WellKnown.resolveEntry")(function* (entry, variables) {
-        const configs = yield* resolveEntry(entry, variables).pipe(Effect.provideService(HttpClient.HttpClient, http))
+        const configs = yield* resolveEntry(entry, variables).pipe(
+          Effect.provideService(HttpClient.HttpClient, http),
+          Effect.provideService(ClientTlsEndpoint.Service, tls),
+        )
         yield* kv.set(configKey(entry.origin), configs)
         return configs
       }),
@@ -227,4 +241,8 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [httpClient, KV.node, Bus.node] })
+export const node = makeGlobalNode({
+  service: Service,
+  layer,
+  deps: [httpClient, ClientTlsEndpoint.node, KV.node, Bus.node],
+})

@@ -159,8 +159,8 @@ for (const surface of ["popover", "dialog"] as const) {
   }
 }
 
-test("the MCP popover shows a failed server and reconnects it from its details", async ({ page }) => {
-  const error = "Streamable HTTP error: Error POSTing to endpoint: 404 Not Found"
+test("the MCP popover shows a certificate error and reconnects from its details", async ({ page }) => {
+  const error = "OpenCode could not verify the MCP server certificate."
   const again = "Streamable HTTP error: Error POSTing to endpoint: 503 Service Unavailable"
   const retries = { connecting: false, failing: true }
 
@@ -189,6 +189,7 @@ test("the MCP popover shows a failed server and reconnects it from its details",
   const row = view.panel.locator(".session-mcp-row").filter({ hasText: "figma-desktop" })
   // The red dot is the status, and opens the error.
   await expect(view.toggle).toHaveAccessibleDescription("Failed")
+  await expect(row.getByRole("button", { name: "Sign in to figma-desktop", exact: true })).toHaveCount(0)
   const failed = row.getByRole("button", { name: "Details for figma-desktop", exact: true })
   view.requests.length = 0
   await failed.click()

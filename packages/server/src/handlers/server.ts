@@ -48,6 +48,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             HttpServerResponse.setCookieUnsafe(ServerAuth.sessionCookieName(request.headers.host), token, {
               path: "/",
               httpOnly: true,
+              secure: auth.secureCookies,
               sameSite: "lax",
               maxAge: Duration.seconds(ServerAuth.SESSION_TTL_SECONDS),
             }),

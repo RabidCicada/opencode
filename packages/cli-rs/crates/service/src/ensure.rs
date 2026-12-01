@@ -136,7 +136,9 @@ impl Run<'_> {
         let file = &self.options.file;
         let info = registration::read(file);
         let probe = match &info {
-            Some(info) => probe::probe(self.transport.as_ref(), info, self.options.timing.request).await,
+            Some(info) => probe::probe_registered(self.transport.as_ref(), info, self.options.timing.request)
+                .await
+                .map_err(Error)?,
             None => Probe { service: None, timed_out: false },
         };
         match (&info, probe.timed_out) {
@@ -150,7 +152,7 @@ impl Run<'_> {
         let answered = match probe.service {
             Some(service) => Some((service, file.clone(), required.is_some())),
             None if self.spawned => started_elsewhere(self.transport.as_ref(), self.options, &self.pool)
-                .await
+                .await?
                 .map(|(service, file)| (service, file, false)),
             None => None,
         };
@@ -255,17 +257,22 @@ async fn started_elsewhere(
     transport: &dyn Transport,
     options: &Options,
     pool: &Pool<Contender>,
-) -> Option<(LocalService, PathBuf)> {
+) -> Result<Option<(LocalService, PathBuf)>, Error> {
     let files = discover::scan(&options.state, std::slice::from_ref(&options.file));
     let probes = files.into_iter().map(|file| async move {
-        let info = registration::read(&file)?;
-        let service = probe::probe(transport, &info, options.timing.request).await.service?;
-        Some((service, file))
+        let Some(info) = registration::read(&file) else { return Ok(None) };
+        let result = probe::probe_registered(transport, &info, options.timing.request).await.map_err(Error)?;
+        Ok(result.service.map(|service| (service, file)))
     });
-    let mut answered: Vec<_> = join_all(probes).await.into_iter().flatten().collect();
+    let mut answered = Vec::new();
+    for result in join_all(probes).await {
+        if let Some(answer) = result? {
+            answered.push(answer);
+        }
+    }
     let ready = answered.iter().position(|(service, _)| probe::decide(service, None) == Decision::Reuse);
     let owned = answered.iter().position(|(service, _)| pool.owns(service.registration.pid));
-    ready.or(owned).map(|index| answered.swap_remove(index))
+    Ok(ready.or(owned).map(|index| answered.swap_remove(index)))
 }
 
 fn spawn_error(command: &[OsString], error: &std::io::Error) -> String {

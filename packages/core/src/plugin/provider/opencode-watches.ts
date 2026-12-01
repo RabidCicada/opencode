@@ -51,6 +51,8 @@ const namespace = "console_watch"
 export interface Console {
   readonly key: string
   readonly server: string
+  /** Long polling uses the Console's configured HTTP client certificate. */
+  readonly pollOnly?: boolean
   /** Resolved on every use, so a refreshed token is the one sent. */
   readonly headers: Effect.Effect<Record<string, string>, unknown>
 }
@@ -513,6 +515,7 @@ const decoder = new TextDecoder()
 function stream(hub: Hub) {
   return Effect.gen(function* () {
     const member = yield* leader(hub)
+    if (member.console.pollOnly) return "refused" as const
     const headers = yield* member.console.headers.pipe(Effect.option)
     if (Option.isNone(headers)) return "failed" as const
     const socket = yield* Socket.makeWebSocket(
@@ -588,9 +591,13 @@ function poll(hub: Hub) {
     let cursor: string | undefined
     let polled = false
     while (true) {
-      if (polled && (yield* Clock.currentTimeMillis) - started >= Duration.toMillis(POLL_RETRY_WEBSOCKET))
-        return "websocket" as const
       const member = yield* leader(hub)
+      if (
+        !member.console.pollOnly &&
+        polled &&
+        (yield* Clock.currentTimeMillis) - started >= Duration.toMillis(POLL_RETRY_WEBSOCKET)
+      )
+        return "websocket" as const
       const query = new URLSearchParams({ wait: String(POLL_WAIT), ...(cursor === undefined ? {} : { cursor }) })
       const page = yield* call(member, "GET", `/api/event-watches/events?${query}`).pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),

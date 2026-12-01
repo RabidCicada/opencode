@@ -48,6 +48,7 @@ import {
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import type { Session } from "@opencode/schema/session"
 import { isRecord } from "@opencode/util/record"
+import { ClientTlsEndpoint } from "../effect/client-tls/endpoint.js"
 import { codecFor } from "../tool/runtime.js"
 import { McpStdio } from "./stdio.js"
 import { McpTarget } from "./target.js"
@@ -560,7 +561,8 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       )
     }
     const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-    const fetch = yield* McpOAuth.loggedFetch({ server, directory: options.directory })
+    const outbound = target.tls ? yield* ClientTlsEndpoint.fetch(target.tls) : undefined
+    const fetch = yield* McpOAuth.loggedFetch({ server, directory: options.directory }, outbound)
     const dialed = McpTarget.dialUrl(target.url, target.config.codemode)
     const open = Effect.fnUntraced(function* (url: URL, protocol: ConfigMCP.Protocol, startup?: number) {
       session.transport = new StreamableHTTPClientTransport(url, {

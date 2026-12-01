@@ -23,6 +23,8 @@ export const makeWithContext = Effect.fn("ServerFetch.makeWithContext")(function
   options: ServerOptions = {},
   boot: BootOptions = {},
 ) {
+  if (options.tls !== undefined)
+    return yield* Effect.fail(new Error("Native TLS listener options require ServerProcess.start"))
   const context = yield* build(createRoutes(options, () => [], boot.overrides ?? []))
   const handler = yield* serve(context, middleware(options))
   return { handler, context }

@@ -5,6 +5,7 @@ import type { OpenCode } from "./client.js"
 
 export * from "./generated/index"
 export { OpenCode } from "./client.js"
+export type { ClientTransport, ResolveTransport } from "../transport.js"
 export type {
   AgentApi,
   AppApi,

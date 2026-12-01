@@ -175,7 +175,10 @@ pub async fn connect(url: &Url, headers: &[(String, String)]) -> Result<Stream, 
         let value = HeaderValue::from_str(value).map_err(|error| Error::HttpFormat(error.into()))?;
         request.headers_mut().insert(name, value);
     }
-    let connector = tokio_tungstenite::Connector::Rustls(crate::transport::tls_config());
+    let tls = crate::tls::connection(url).map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    let connector = tokio_tungstenite::Connector::Rustls(
+        tls.map_or_else(crate::transport::tls_config, |profile| profile.config.clone()),
+    );
     let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)).await?;
     Ok(socket)
 }

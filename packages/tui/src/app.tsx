@@ -225,6 +225,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     baseUrl: input.server.endpoint.url,
     headers,
     fetch: noTimeoutFetch,
+    transport: input.server.endpoint.transport,
   }
   const api = OpenCode.make(options)
   const location = yield* Effect.tryPromise(() => api.file.list({ location: { directory: process.cwd() } })).pipe(
@@ -239,8 +240,13 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     ? {
         reconnect: async (signal: AbortSignal) => {
           const endpoint = await managed.reconnect(signal)
-          const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint), fetch: noTimeoutFetch }
-          return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers }
+          const next = {
+            baseUrl: endpoint.url,
+            headers: Service.headers(endpoint),
+            fetch: noTimeoutFetch,
+            transport: endpoint.transport,
+          }
+          return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers, transport: next.transport }
         },
         restart: managed.restart,
       }
@@ -410,6 +416,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                               api={api}
                                               url={input.server.endpoint.url}
                                               headers={headers}
+                                              transport={input.server.endpoint.transport}
                                               service={service}
                                             >
                                               <PermissionProvider>

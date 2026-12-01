@@ -1,4 +1,5 @@
 /** @jsxImportSource @opentui/solid */
+import type { McpServer } from "@opencode/client"
 import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
 import { onMount } from "solid-js"
@@ -49,7 +50,14 @@ test("returns to the MCP server list after OAuth completes", async () => {
 
 test("opens an investigation draft for a failed MCP server at its originating location", async () => {
   const location = { directory: "/projects/example", workspaceID: "workspace_example" }
-  const fixture = await renderMcp({ failed: true, location })
+  const fixture = await renderMcp({
+    location,
+    server: {
+      name: "linear",
+      status: { status: "failed", error: "MCP error -32000: Connection closed" },
+      integrationID: "mcp_linear",
+    },
+  })
 
   try {
     await fixture.app.waitForFrame((frame) => frame.includes("Failed !"))
@@ -75,8 +83,28 @@ test("opens an investigation draft for a failed MCP server at its originating lo
   }
 })
 
+test("shows an MCP certificate failure and retries the connection", async () => {
+  const error = "OpenCode could not verify the MCP server certificate."
+  const fixture = await renderMcp({ server: { name: "echo", status: { status: "failed", error } } })
+
+  try {
+    await fixture.app.waitForFrame((frame) => frame.includes("Failed !"))
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes(error))
+    fixture.app.mockInput.pressEscape()
+    await fixture.app.waitForFrame((frame) => frame.includes("MCP servers") && frame.includes("Failed !"))
+    fixture.app.mockInput.pressKey(" ")
+    await fixture.app.waitForFrame((frame) => frame.includes("Connected ✓"))
+
+    expect(fixture.connect).toBe(1)
+    expect(fixture.oauth).toBe(0)
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
 async function renderMcp(options?: {
-  failed?: boolean
+  server?: McpServer
   complete?: boolean
   location?: { directory: string; workspaceID?: string }
 }) {
@@ -85,6 +113,11 @@ async function renderMcp(options?: {
   let connect = 0
   let polls = 0
   let route!: ReturnType<typeof useRoute>
+  const server: McpServer = options?.server ?? {
+    name: "linear",
+    status: { status: "needs_auth", error: "Authentication required" },
+    integrationID: "mcp_linear",
+  }
   const calls = createFetch((url, request) => {
     const location = {
       ...(options?.location ?? { directory: process.cwd() }),
@@ -94,15 +127,7 @@ async function renderMcp(options?: {
     if (url.pathname === "/api/mcp")
       return json({
         location,
-        data: [
-          {
-            name: "linear",
-            status: options?.failed
-              ? { status: "failed", error: "MCP error -32000: Connection closed" }
-              : { status: "needs_auth", error: "Authentication required" },
-            integrationID: "mcp_linear",
-          },
-        ],
+        data: [{ ...server, status: connect ? { status: "connected" } : server.status }],
       })
     if (url.pathname === "/api/integration")
       return json({
@@ -133,8 +158,15 @@ async function renderMcp(options?: {
       polls++
       return json({ location, data: { status: options?.complete && polls > 1 ? "complete" : "pending" } })
     }
-    if (url.pathname === "/api/experimental/mcp/linear/connect" && request.method === "POST") {
+    if (url.pathname === `/api/experimental/mcp/${server.name}/connect` && request.method === "POST") {
       connect++
+      events.emit({
+        id: "evt_mcp_connected",
+        created: 1,
+        type: "mcp.status.changed",
+        location,
+        data: { server: server.name },
+      })
       return new Response(null, { status: 204 })
     }
     return undefined

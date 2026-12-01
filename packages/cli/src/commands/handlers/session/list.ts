@@ -1,5 +1,4 @@
-import { OpenCode, type SessionInfo } from "@opencode/client"
-import { Service } from "@opencode/client/effect/service"
+import type { SessionInfo } from "@opencode/client"
 import { Effect, Option, Stream } from "effect"
 import { EOL } from "node:os"
 import { Commands } from "../../commands"
@@ -11,7 +10,7 @@ const handler = Effect.fn("cli.session.list")(function* (
   input: Runtime.Input<typeof Commands.commands.session.commands.list>,
 ) {
   const server = yield* ServerConnection.resolve()
-  const client = OpenCode.make({ baseUrl: server.endpoint.url, headers: Service.headers(server.endpoint) })
+  const client = ServerConnection.client(server.endpoint)
   const location = yield* Effect.tryPromise({
     try: (signal) => client.location.get({ location: { directory: process.cwd() } }, { signal }),
     catch: (cause) => cause,

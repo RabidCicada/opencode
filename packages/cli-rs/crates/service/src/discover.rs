@@ -25,7 +25,7 @@ pub struct Found {
 }
 
 /// Why no candidate was usable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Missing {
     /// Why the first registration that answered or timed out could not be used, if any (such as
     /// "Background service failed to start").
@@ -34,6 +34,8 @@ pub struct Missing {
     /// starting, or it did not answer in time. A client waits on it instead of starting a service
     /// beside it. When this is `None`, a `reason` is final: the service failed or is incompatible.
     pub pending: Option<PathBuf>,
+    /// Authentication of a live HTTPS owner failed. The client must surface the error without falling back.
+    pub protected: bool,
 }
 
 /// Discovers a ready, compatible service. `env_channel` is `OPENCODE_CHANNEL`. Among the scanned
@@ -50,11 +52,11 @@ pub async fn discover_with(
     owner: &Owner,
 ) -> Result<Found, Missing> {
     let preferred = preferred(paths, env_channel);
-    let mut missing = Missing { reason: None, pending: None };
+    let mut missing = Missing::default();
     for file in &preferred {
         match usable(transport, file).await {
             Ok(found) => return Ok(found),
-            Err(unusable) => missing.add(file, unusable),
+            Err(unusable) => missing.add(file, unusable)?,
         }
     }
     let scanned = scan(&paths.state, &preferred);
@@ -64,7 +66,7 @@ pub async fn discover_with(
     for (file, result) in scanned.iter().zip(results) {
         match result {
             Ok(found) => ready.push(found),
-            Err(unusable) => missing.add(file, unusable),
+            Err(unusable) => missing.add(file, unusable)?,
         }
     }
     if ready.len() < 2 {
@@ -171,16 +173,20 @@ fn resolve(program: &std::ffi::OsStr) -> Option<PathBuf> {
 }
 
 impl Missing {
-    fn add(&mut self, file: &Path, unusable: Unusable) {
+    fn add(&mut self, file: &Path, unusable: Unusable) -> Result<(), Self> {
         let reason = match unusable {
-            Unusable::Gone => return,
+            Unusable::Gone => return Ok(()),
             Unusable::Pending(reason) => {
                 self.pending.get_or_insert_with(|| file.to_owned());
                 reason
             }
             Unusable::Failed(reason) => reason,
+            Unusable::UnverifiedHttps(reason) => {
+                return Err(Self { reason: Some(reason), pending: None, protected: true });
+            }
         };
         self.reason.get_or_insert(reason);
+        Ok(())
     }
 }
 
@@ -233,12 +239,15 @@ enum Unusable {
     Pending(String),
     /// Failed to start, or incompatible.
     Failed(String),
+    /// Failed to verify a live HTTPS owner. Stop discovery without starting another server.
+    UnverifiedHttps(String),
 }
 
 // The service registered in `file` when it is ready and compatible.
 async fn usable(transport: &dyn Transport, file: &Path) -> Result<Found, Unusable> {
     let registration = registration::read(file).ok_or(Unusable::Gone)?;
-    let probe = probe::probe(transport, &registration, REQUEST_TIMEOUT).await;
+    let probe =
+        probe::probe_registered(transport, &registration, REQUEST_TIMEOUT).await.map_err(Unusable::UnverifiedHttps)?;
     if probe.timed_out {
         return Err(Unusable::Pending(format!("Background service at {} is not responding", registration.url)));
     }
@@ -403,7 +412,7 @@ mod tests {
     async fn reports_why_an_answering_service_was_not_used() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
-        assert_eq!(found(&Server::default(), &paths, None).await, Err(Missing { reason: None, pending: None }));
+        assert_eq!(found(&Server::default(), &paths, None).await, Err(Missing::default()));
         register(&paths, "service.json", 1001, 0);
         let failed = server([(
             "http://127.0.0.1:1001/api/info".to_owned(),
@@ -411,7 +420,7 @@ mod tests {
         )]);
         assert_eq!(
             found(&failed, &paths, None).await,
-            Err(Missing { reason: Some("Background service failed to start".to_owned()), pending: None })
+            Err(Missing { reason: Some("Background service failed to start".to_owned()), ..Missing::default() })
         );
     }
 
@@ -429,7 +438,8 @@ mod tests {
             found(&starting, &paths, None).await,
             Err(Missing {
                 reason: Some("Background service at http://127.0.0.1:1002 is still starting".to_owned()),
-                pending: Some(paths.state.join("service-oc-x.json"))
+                pending: Some(paths.state.join("service-oc-x.json")),
+                ..Missing::default()
             })
         );
         let hanging = server([("http://127.0.0.1:1002/api/info".to_owned(), Reply::Hang)]);
@@ -437,7 +447,8 @@ mod tests {
             found(&hanging, &paths, None).await,
             Err(Missing {
                 reason: Some("Background service at http://127.0.0.1:1002 is not responding".to_owned()),
-                pending: Some(paths.state.join("service-oc-x.json"))
+                pending: Some(paths.state.join("service-oc-x.json")),
+                ..Missing::default()
             })
         );
         // A starting service anywhere wins over a failed one in a preferred registration.

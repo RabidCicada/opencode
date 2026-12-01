@@ -1,5 +1,5 @@
-import { Service, type Endpoint } from "@opencode/client/effect/service"
-import { OpenCode, type SessionMessageAssistantTool } from "@opencode/client/promise"
+import type { Endpoint } from "@opencode/client/effect/service"
+import type { SessionMessageAssistantTool } from "@opencode/client/promise"
 import { FSUtil } from "@opencode/util/fs-util"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { constants } from "node:fs"
@@ -76,12 +76,8 @@ async function run(input: RunCommandInput, signal: AbortSignal) {
 }
 
 async function execute(input: RunCommandInput, prepared: Prepared, endpoint: Endpoint, signal: AbortSignal) {
-  const client = OpenCode.make({
-    baseUrl: endpoint.url,
-    headers: Service.headers(endpoint),
-    // Bun's default five-minute deadline terminates the event stream used by long-running sessions.
-    fetch: noTimeoutFetch,
-  })
+  // Bun's default five-minute deadline terminates the event stream used by long-running sessions.
+  const client = ServerConnection.client(endpoint, noTimeoutFetch)
   const explicit = parseRunModel(input.model)
   const location = { directory: prepared.directory }
   const worktree =

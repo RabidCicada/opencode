@@ -1,3 +1,5 @@
+import type { ClientTransport, ResolveTransport } from "./transport.js"
+
 /** Connection details for a local OpenCode service. */
 export type Endpoint = {
   /** Base URL of the service. */
@@ -11,6 +13,8 @@ export type Endpoint = {
     /** Basic authentication password. */
     readonly password: string
   }
+  /** Process-local transport selected by the caller for this endpoint. */
+  readonly transport?: ClientTransport
 }
 
 /** Options used to discover the local OpenCode service. */
@@ -19,6 +23,8 @@ export type DiscoverOptions = {
   readonly file?: string
   /** Required exact service version or compatibility predicate. */
   readonly version?: string | ((version: string) => boolean)
+  /** Resolve the transport for the owner's advertised URL. */
+  readonly resolveTransport?: ResolveTransport
 }
 
 /** Reason ensuring the service requires a new process. */
@@ -40,6 +46,8 @@ export type StopOptions = {
   readonly file?: string
   /** How to handle persistent terminals before stopping the service. */
   readonly pty?: "clear" | "handoff"
+  /** Resolve the transport used to request a terminal handoff. */
+  readonly resolveTransport?: ResolveTransport
 }
 
 /** Contents of the local service registration file. */

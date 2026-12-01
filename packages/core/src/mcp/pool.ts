@@ -74,6 +74,8 @@ type RemoteKey = Omit<McpConnection.Spec, "name" | "directory" | "target"> & {
   readonly config: Mcp.RemoteConfig
   /** The active OAuth credential's ID, which a token refresh keeps and a sign-in replaces. */
   readonly credential: string | undefined
+  /** Fingerprint of the client certificate and server trust bundle. */
+  readonly tls?: string
 }
 
 type LocalKey = Omit<McpConnection.Spec, "name" | "directory" | "target"> & {
@@ -109,6 +111,7 @@ export const catalogKey = (input: RemoteKey | (Omit<LocalKey, "cwd"> & { readonl
       ...spec,
       ...common,
       credential: input.credential ?? null,
+      ...(input.tls ? { tls: input.tls } : {}),
       url: input.config.url,
       headers: fingerprint(input.config.headers),
       oauth:

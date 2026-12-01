@@ -26,6 +26,8 @@ import { Cause, Clock, Data, Deferred, Duration, Effect, Exit, Option, Schema } 
 import { FetchHttpClient } from "effect/http"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { Credential } from "../credential.js"
+import { ClientTlsEndpoint } from "../effect/client-tls/endpoint.js"
+import { ClientTlsOutbound } from "../effect/client-tls/outbound.js"
 import { OauthLoopback } from "../oauth/loopback.js"
 import { OauthCallbackPage } from "../oauth/page.js"
 import { OauthRedirect } from "../oauth/redirect.js"
@@ -52,10 +54,10 @@ const rejections = new Set<string>([
   OAuthErrorCode.UnauthorizedClient,
 ])
 
-export const loggedFetch = (fields: { readonly server: string; readonly directory?: string }) =>
+export const loggedFetch = (fields: { readonly server: string; readonly directory?: string }, outbound?: FetchLike) =>
   Effect.gen(function* () {
     const run = Effect.runPromiseWith(yield* Effect.context())
-    const fetch = yield* FetchHttpClient.Fetch
+    const fetch = outbound ?? (yield* FetchHttpClient.Fetch)
     // Bun's idle deadline is off because a tool call can stay silent for minutes; the MCP execution timeout still
     // applies. Requests use `FetchHttpClient.Fetch`, which an embedder can replace, rather than the global fetch.
     const send: FetchLike = (url, init) => fetch(url, { ...init, timeout: false } as BunFetchRequestInit)
@@ -75,7 +77,6 @@ export const loggedFetch = (fields: { readonly server: string; readonly director
             yield* Effect.logWarning("mcp oauth request rejected", {
               ...result,
               error: error?.code,
-              message: error?.message,
             })
           }
           if (operation && response.ok) {
@@ -105,6 +106,22 @@ export const loggedFetch = (fields: { readonly server: string; readonly director
     }
     return request
   })
+
+const oauthFetch = Effect.fnUntraced(function* (server: string, target: McpTarget.Remote) {
+  const fetch = yield* FetchHttpClient.Fetch
+  const origin = yield* ClientTlsOutbound.select()
+  const resource = target.tls ? yield* ClientTlsEndpoint.fetch(target.tls) : undefined
+  return yield* loggedFetch({ server }, async (url, init) => {
+    const parsed = new URL(url)
+    // The protected resource and metadata hosted at its origin use the MCP identity. An issuer at a different
+    // origin can receive a certificate only through its own operator-owned binding.
+    const send = resource && parsed.origin === target.url.origin ? resource : await origin(parsed)
+    if (send) return send(url, init)
+    // OAuth token POSTs can contain a code, a refresh token, or a client secret. When the resource has a TLS
+    // binding, require explicit final endpoints even for an authorization server using ordinary HTTPS.
+    return fetch(url, resource ? { ...init, redirect: "error" } : init)
+  })
+})
 
 // A configured authorization server document stands in for RFC 9728 discovery: the SDK reuses this
 // state instead of probing the resource server, whose well-known path may not exist.
@@ -338,14 +355,15 @@ export const connectProvider = Effect.fnUntraced(function* (input: {
   if (found?.value.type !== "oauth") return { token: async () => undefined }
   const id = found.id
   const credentials = yield* Credential.Service
-  const fetchFn = yield* loggedFetch({ server: input.server })
   const run = Effect.runPromiseWith(yield* Effect.context())
   const read = credentials.get(id).pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value : undefined)))
   const refresh = (stale: (current: Credential.OAuth, now: number) => boolean, resourceMetadataUrl?: URL) =>
     credentials.refresh(id, {
       stale,
       refresh: (current) =>
-        exchange({ target: input.target, fetchFn, current, resourceMetadataUrl }).pipe(
+        oauthFetch(input.server, input.target).pipe(
+          Effect.flatMap((fetchFn) => exchange({ target: input.target, fetchFn, current, resourceMetadataUrl })),
+          Effect.scoped,
           Effect.tapError((error) =>
             error instanceof RefreshRejected
               ? Effect.logWarning("mcp oauth credential invalidated", { credentialID: id, reason: error.message }).pipe(
@@ -490,7 +508,7 @@ export const authorize = (input: {
     const run = Effect.runPromiseWith(context)
     const runFork = Effect.runForkWith(context)
     const credentials = yield* Credential.Service
-    const fetchFn = yield* loggedFetch({ server: input.name }).pipe(Effect.annotateLogs(fields))
+    const fetchFn = yield* oauthFetch(input.name, input.target).pipe(Effect.annotateLogs(fields))
     yield* Effect.logInfo("mcp oauth authorization started", fields)
     const oauth = input.target.config.oauth || undefined
     const store = memoryStore()
@@ -560,7 +578,7 @@ export const authorize = (input: {
 
     // The server's 401 names where its resource metadata lives and which scopes it wants; without it
     // discovery can only guess the well-known path, which not every server layout answers.
-    const challenge = yield* Effect.tryPromise((signal) =>
+    const probe = Effect.tryPromise((signal) =>
       fetchFn(input.target.url, {
         method: "POST",
         headers: {
@@ -579,8 +597,11 @@ export const authorize = (input: {
     ).pipe(
       Effect.map((response) => extractWWWAuthenticateParams(response)),
       Effect.timeout("5 seconds"),
-      Effect.orElseSucceed(() => ({ resourceMetadataUrl: undefined, scope: undefined })),
     )
+    // A failed certificate handshake is not an invitation to log in against a guessed authorization server.
+    const challenge = yield* input.target.tls
+      ? probe
+      : probe.pipe(Effect.orElseSucceed(() => ({ resourceMetadataUrl: undefined, scope: undefined })))
     const resourceMetadataUrl = challenge.resourceMetadataUrl
     // CIMD needs the server to advertise it and accept public clients, and our published document only
     // lists the loopback redirect; a configured client_id always wins.

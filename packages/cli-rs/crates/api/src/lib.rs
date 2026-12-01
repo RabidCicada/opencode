@@ -10,6 +10,7 @@ pub mod memory;
 pub mod pty;
 pub mod query;
 pub mod sse;
+mod tls;
 pub mod transport;
 pub mod ws;
 

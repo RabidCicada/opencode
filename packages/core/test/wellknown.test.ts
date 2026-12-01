@@ -1,17 +1,64 @@
 import { expect } from "bun:test"
 import { Effect, Fiber, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
+import { ClientTlsEndpoint } from "@opencode/core/effect/client-tls/endpoint"
 import { KV } from "@opencode/core/kv"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
 import { WellKnown } from "@opencode/core/wellknown"
+import { withEnv } from "./fixture/env"
 import { location } from "./fixture/location"
+import { tlsCertificates } from "./fixture/tls"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(FetchHttpClient.layer)
 const serviceIt = testEffect(LayerNode.compile(LayerNode.group([WellKnown.node, KV.node, Bus.node])))
+
+it.live("uses the operator identity for both well-known discovery and authenticated remote config", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const tls = yield* tlsCertificates(directory.path)
+    const server = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls,
+          fetch(request) {
+            const url = new URL(request.url)
+            if (url.pathname === "/.well-known/opencode")
+              return Response.json({
+                remote_config: { url: `${url.origin}/config`, headers: { authorization: "Bearer {env:TOKEN}" } },
+              })
+            if (url.pathname === "/config" && request.headers.get("authorization") === "Bearer fixture")
+              return Response.json({ config: { model: "remote/model" } })
+            return new Response(null, { status: 404 })
+          },
+        }),
+      ),
+      (server) => Effect.promise(() => server.stop(true)),
+    )
+    const manifest = `${directory.path}/tls.json`
+    yield* Effect.promise(() =>
+      Bun.write(
+        manifest,
+        JSON.stringify({
+          profiles: { console: { cert_file: tls.files.client, key_file: tls.files.clientKey, ca_file: tls.files.ca } },
+          outbound: { [server.url.origin]: "console" },
+        }),
+      ),
+    )
+    yield* withEnv({ OPENCODE_TLS_CONFIG: manifest }, () =>
+      WellKnown.resolve({ origin: server.url.origin, variables: { TOKEN: "fixture" } }).pipe(
+        Effect.provide(LayerNode.compile(ClientTlsEndpoint.node)),
+        Effect.tap((result) => Effect.sync(() => expect(result).toEqual([{ model: "remote/model" }]))),
+      ),
+    )
+  }),
+)
 
 it.live("loads embedded and remote configuration", () =>
   Effect.acquireUseRelease(

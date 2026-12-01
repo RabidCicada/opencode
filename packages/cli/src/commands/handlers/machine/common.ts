@@ -3,12 +3,10 @@ import {
   isForbiddenError,
   isInvalidRequestError,
   isMachineNotFoundError,
-  OpenCode,
   type MachineInfo,
   type MachineInvite,
   type MachineStatus,
 } from "@opencode/client/promise"
-import { Service } from "@opencode/client/effect/service"
 import { MACHINE_LINK_PATH } from "@opencode/protocol/groups/machine"
 import type { Machine } from "@opencode/schema/machine"
 import { Effect, Option } from "effect"
@@ -31,7 +29,7 @@ export const ensureMachineClient = Effect.fn("cli.machine.client")(function* () 
       new Error("Managing machines requires the background service; run `opencode service unset disabled` first."),
     )
   const server = yield* ServerConnection.resolve()
-  return OpenCode.make({ baseUrl: server.endpoint.url, headers: Service.headers(server.endpoint) })
+  return ServerConnection.client(server.endpoint)
 })
 
 export function machineReach(urls: ReadonlyArray<string>): Array<Machine.Reach> {

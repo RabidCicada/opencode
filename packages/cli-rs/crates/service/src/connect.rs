@@ -197,7 +197,7 @@ pub async fn resolve(
     .await
     {
         Ok(found) => found,
-        Err(_) if options.standalone_fallback => return start_standalone(env).await,
+        Err(missing) if options.standalone_fallback && !missing.protected => return start_standalone(env).await,
         Err(missing) => {
             ensure_missing(transport.clone(), paths, env, &config, own.clone(), options.on_start, missing).await?
         }
@@ -592,6 +592,33 @@ mod tests {
             )
         );
         assert!(kept);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unverified_live_https_registration_prevents_service_and_standalone_fallbacks() {
+        let dir = opencode_util::temp::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let file = paths.state.join("service.json");
+        let registration = format!(r#"{{"url":"https://127.0.0.1:4096","pid":{},"password":"p"}}"#, std::process::id());
+        std::fs::write(&file, &registration).unwrap();
+        std::fs::write(paths.state.join("service-oc-x.json"), r#"{"url":"http://127.0.0.1:4097","pid":9}"#).unwrap();
+        let fallback = Options { standalone_fallback: true, ..options(None) };
+        let ensure_options = ensure::Options::new(file.clone(), paths.state.clone(), &missing_ts().ts());
+        let expected = "Could not verify the running HTTPS background service at https://127.0.0.1:4096. Check its TLS profile and service credentials.";
+        let https = "https://127.0.0.1:4096/api/info";
+        for reply in [Reply::Refused, Reply::json(401, r#"{"_tag":"UnauthorizedError"}"#), Reply::Hang] {
+            let server = Arc::new(Server::default().reply(https, reply).reply(OTHER, Reply::json(200, HEALTH)));
+            for options in [&options(None), &fallback] {
+                assert_eq!(message(resolve(server.clone(), &paths, &missing_ts(), options).await), expected);
+            }
+            assert_eq!(reconnect(server.clone(), &paths, &missing_ts()).await.unwrap_err().message, expected);
+            let error = ensure::ensure(server.clone(), &ensure_options, &mut |_| panic!("started a contender"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, expected);
+            assert!(server.requests().iter().all(|(url, _)| url == https));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), registration);
+        }
     }
 
     // A killed service leaves its registration. On Windows a closed localhost port is refused only after about 2 s,

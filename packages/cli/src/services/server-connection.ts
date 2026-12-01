@@ -7,6 +7,7 @@ import { Env } from "../env"
 import { ServiceConfig } from "./service-config"
 import { start } from "./standalone"
 import { errorMessage } from "../util/error"
+import { makeBackendTransportResolver } from "./backend-transport"
 
 export type Args = {
   readonly server?: string
@@ -33,13 +34,18 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return yield* Effect.fail(new Error("--server and --standalone cannot be combined"))
   if (server !== undefined) {
     const password = yield* Env.password
+    const transport = yield* Effect.tryPromise({
+      try: () => makeBackendTransportResolver()(server),
+      catch: (cause) =>
+        cause instanceof Error ? cause : new Error("Could not configure the OpenCode backend transport"),
+    })
     const endpoint = {
       url: server,
       auth: password ? { type: "basic" as const, username: "opencode", password: Redacted.value(password) } : undefined,
+      transport,
     } satisfies Endpoint
-    const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
     const health = yield* Effect.tryPromise({
-      try: () => client.server.info({ signal: AbortSignal.timeout(5_000) }),
+      try: () => client(endpoint).server.info({ signal: AbortSignal.timeout(5_000) }),
       catch: (cause) => connectError(endpoint, cause),
     })
     if (health.version !== OPENCODE_VERSION)
@@ -49,14 +55,14 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    return { endpoint: yield* start(), standalone: true } satisfies Resolved
+    return standaloneServer(yield* start())
   }
 
   const mismatch = args.mismatch ?? "ignore"
   const options = yield* ServiceConfig.options({ checkVersion: mismatch !== "ignore" })
   if (args.autostart === false) {
     const endpoint = yield* Service.discover({ ...options, version: undefined })
-    if (!endpoint) return { endpoint: yield* start(), standalone: true } satisfies Resolved
+    if (!endpoint) return standaloneServer(yield* start())
     return { endpoint, service: managedService(options) } satisfies Resolved
   }
   return {
@@ -65,13 +71,17 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
   } satisfies Resolved
 })
 
+function standaloneServer(endpoint: Endpoint): Resolved {
+  return { endpoint, standalone: true }
+}
+
 function managedService(options: EnsureOptions) {
   const reconnectOptions = { ...options, version: undefined }
   return {
     reconnect: () => Service.ensure(reconnectOptions),
     restart: () =>
       Effect.gen(function* () {
-        yield* Service.stop({ file: options.file, pty: "handoff" })
+        yield* Service.stop({ file: options.file, pty: "handoff", resolveTransport: options.resolveTransport })
         yield* Service.ensure(reconnectOptions)
       }),
   }
@@ -82,9 +92,24 @@ export const shutdownPersistentPty = Effect.fn("cli.server-connection.shutdown-p
 ) {
   const endpoint = yield* Service.discover({ ...options, version: undefined })
   if (!endpoint) return
-  const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
-  yield* Effect.tryPromise(() => client.experimental.persistentPty.shutdown())
+  yield* Effect.tryPromise(() => client(endpoint).experimental.persistentPty.shutdown())
 })
+
+export function client(endpoint: Endpoint, fetch?: typeof globalThis.fetch) {
+  return OpenCode.make({
+    baseUrl: endpoint.url,
+    headers: Service.headers(endpoint),
+    transport: endpoint.transport,
+    fetch,
+  })
+}
+
+/** Resolve an API path under the configured backend base, including any URL path prefix. */
+export function apiUrl(endpoint: Endpoint, pathname: string) {
+  const base = new URL(endpoint.url)
+  if (!base.pathname.endsWith("/")) base.pathname += "/"
+  return new URL(`./${pathname.replace(/^\//, "")}`, base)
+}
 
 const resolveManaged = Effect.fnUntraced(function* (options: EnsureOptions, mismatch: NonNullable<Args["mismatch"]>) {
   if (mismatch === "replace") return yield* Service.ensure(options)

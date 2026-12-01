@@ -1,4 +1,3 @@
-import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/effect/service"
 import { Session } from "@opencode/schema/session"
 import { Effect, Option, Schema } from "effect"
@@ -27,24 +26,24 @@ export default Runtime.handler(
       text,
     )
     const server = yield* ServerConnection.resolve()
-    const client = OpenCode.make({
-      baseUrl: server.endpoint.url,
-      headers: Service.headers(server.endpoint),
-    })
+    const client = ServerConnection.client(server.endpoint)
     const location = yield* Effect.promise(() =>
       client.location.get({
         location: { directory: path.resolve(Option.getOrElse(input.directory, () => process.cwd())) },
       }),
     )
     const response = yield* Effect.promise(() =>
-      fetch(new URL("/api/experimental/session/import", server.endpoint.url), {
-        method: "POST",
-        headers: { ...Service.headers(server.endpoint), "content-type": "application/json" },
-        body: JSON.stringify({
-          ...data,
-          location: { directory: location.directory },
-        }),
-      }),
+      (server.endpoint.transport?.fetch ?? fetch)(
+        ServerConnection.apiUrl(server.endpoint, "/api/experimental/session/import"),
+        {
+          method: "POST",
+          headers: { ...Service.headers(server.endpoint), "content-type": "application/json" },
+          body: JSON.stringify({
+            ...data,
+            location: { directory: location.directory },
+          }),
+        },
+      ),
     )
     if (response.status === 409) {
       process.stderr.write(`Session already exists${EOL}`)

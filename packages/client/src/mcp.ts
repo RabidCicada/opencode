@@ -1,3 +1,5 @@
+import type { ClientTransport } from "./transport.js"
+
 export type ClientMcpOptions = {
   /** Base URL of the opencode server, for example `http://127.0.0.1:4096`. Its query params are kept. */
   readonly url: string
@@ -9,6 +11,7 @@ export type ClientMcpOptions = {
   readonly headers?: Record<string, string>
   readonly tools: ReadonlyArray<ClientMcpTool>
   readonly WebSocket?: typeof WebSocket
+  readonly openSocket?: ClientTransport["openSocket"]
 }
 
 export type ClientMcpTool = {
@@ -69,11 +72,8 @@ export function connectClientMcp(options: ClientMcpOptions): ClientMcpConnection
 
   const connect = () => {
     if (state.disposed) return
-    const Socket = options.WebSocket ?? WebSocket
-    const socket = options.headers
-      ? // Bun and Node accept a `{ headers }` init as the second argument; the DOM typings only know protocols.
-        new Socket(endpoint(options), { headers: options.headers } as unknown as string[])
-      : new Socket(endpoint(options))
+    const url = endpoint(options)
+    const socket = options.openSocket ? options.openSocket(url, options.headers) : stockSocket(url, options)
     state.socket = socket
     socket.addEventListener("message", (event) => {
       if (state.disposed || typeof event.data !== "string") return
@@ -105,6 +105,12 @@ export function connectClientMcp(options: ClientMcpOptions): ClientMcpConnection
       state.socket?.close(1000)
     },
   }
+}
+
+function stockSocket(url: URL, options: ClientMcpOptions) {
+  const Socket = options.WebSocket ?? WebSocket
+  // Bun and Node accept `{ headers }`; the DOM typings only know protocols.
+  return options.headers ? new Socket(url, { headers: options.headers } as unknown as string[]) : new Socket(url)
 }
 
 async function respond(options: ClientMcpOptions, method: string, params: Message["params"]) {

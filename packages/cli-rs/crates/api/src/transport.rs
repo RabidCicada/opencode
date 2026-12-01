@@ -162,17 +162,18 @@ impl<T> std::fmt::Debug for SseResponse<T> {
 #[derive(Debug, Clone)]
 pub struct Reqwest {
     client: reqwest::Client,
+    configured: bool,
 }
 
 impl Reqwest {
     pub fn new(client: reqwest::Client) -> Self {
-        Self { client }
+        Self { client, configured: false }
     }
 }
 
 impl Default for Reqwest {
     fn default() -> Self {
-        Self::new(http_client())
+        Self { client: http_client(), configured: true }
     }
 }
 
@@ -189,9 +190,12 @@ pub fn http_client() -> reqwest::Client {
 /// requests on them (see `clippy.toml`).
 #[allow(clippy::disallowed_methods)]
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(rustls::ClientConfig::clone(&tls_config()))
-        .redirect(reqwest::redirect::Policy::none())
+    client_builder_with_tls(&tls_config())
+}
+
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn client_builder_with_tls(config: &rustls::ClientConfig) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_backend_preconfigured(config.clone()).redirect(reqwest::redirect::Policy::none())
 }
 
 /// The redirects Bun's `fetch` follows before it fails with `TooManyRedirects` (the spec says 20).
@@ -210,13 +214,19 @@ pub enum FetchError {
     Location(#[from] crate::js::UrlError),
     #[error("a streamed request body cannot follow a redirect")]
     StreamedBody,
+    #[error("The OpenCode server redirected a request using a TLS client certificate.")]
+    TlsRedirect,
 }
 
 /// Sends `request` and follows redirects as Bun's `fetch` does: `Location` resolves through `js::join_url`; 301
 /// and 302 turn a POST into a GET, and 303 turns anything but HEAD into a GET, without the body; 307 and 308 keep
 /// the method and body; a change of origin drops the credentials; a target that is not HTTP(S) is an error.
-#[allow(clippy::disallowed_methods)]
 pub async fn fetch(request: reqwest::RequestBuilder) -> Result<reqwest::Response, FetchError> {
+    send(request, true).await
+}
+
+#[allow(clippy::disallowed_methods)]
+async fn send(request: reqwest::RequestBuilder, follow: bool) -> Result<reqwest::Response, FetchError> {
     let (client, request) = request.build_split();
     let mut request = request?;
     let mut redirects = 0;
@@ -229,6 +239,9 @@ pub async fn fetch(request: reqwest::RequestBuilder) -> Result<reqwest::Response
         else {
             return Ok(response);
         };
+        if !follow {
+            return Err(FetchError::TlsRedirect);
+        }
         redirects += 1;
         if redirects > MAX_REDIRECTS {
             return Err(FetchError::TooManyRedirects);
@@ -270,7 +283,7 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
             .with_safe_default_protocol_versions()
             .expect("ring supports the default TLS versions")
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PlatformVerifier { provider, verifier: OnceLock::new() }))
+            .with_custom_certificate_verifier(Arc::new(PlatformVerifier::new(provider)))
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(config)
@@ -280,12 +293,16 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
 
 /// `rustls_platform_verifier::Verifier`, created on the first certificate check.
 #[derive(Debug)]
-struct PlatformVerifier {
+pub(crate) struct PlatformVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
     verifier: OnceLock<Result<rustls_platform_verifier::Verifier, rustls::Error>>,
 }
 
 impl PlatformVerifier {
+    pub(crate) fn new(provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        Self { provider, verifier: OnceLock::new() }
+    }
+
     fn get(&self) -> Result<&rustls_platform_verifier::Verifier, rustls::Error> {
         self.verifier
             .get_or_init(|| rustls_platform_verifier::Verifier::new(self.provider.clone()))
@@ -334,14 +351,22 @@ impl Transport for Reqwest {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
-            let mut builder = self.client.request(method, request.url);
+            let tls = if self.configured { crate::tls::connection(&request.url)? } else { None };
+            let client = tls.as_ref().map_or(&self.client, |profile| &profile.http);
+            let mut builder = client.request(method, request.url);
             for (name, value) in &request.headers {
                 builder = builder.header(name, value);
             }
             if let Some(body) = request.body {
                 builder = builder.body(body);
             }
-            let response = fetch(builder).await.map_err(|error| describe(&error))?;
+            let response = send(builder, tls.is_none()).await.map_err(|error| {
+                if tls.is_some() && matches!(error, FetchError::Request(_)) {
+                    "Could not connect to the OpenCode server using the configured TLS profile.".to_owned()
+                } else {
+                    describe(&error)
+                }
+            })?;
             let headers = response
                 .headers()
                 .iter()

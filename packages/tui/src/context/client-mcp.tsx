@@ -17,7 +17,7 @@ export function ClientMcp() {
   const route = useRoute()
   const tabs = useSessionTabs()
   const terminals = useSessionTerminals()
-  const state: { key?: string; connection?: ClientMcpConnection } = {}
+  const state: { key?: string; connection?: ClientMcpConnection; transport?: typeof client.transport } = {}
 
   const openTerminal = async (calledBy: string | undefined) => {
     const result = await terminalFor(calledBy)
@@ -66,9 +66,10 @@ export function ClientMcp() {
     const url = client.url
     const directory = location.ref?.directory ?? data.location.default().directory
     const key = enabled() && url ? JSON.stringify([url, client.headers, directory]) : undefined
-    if (key === state.key) return
+    if (key === state.key && state.transport === client.transport) return
     void state.connection?.close()
     state.key = key
+    state.transport = client.transport
     state.connection =
       key && url
         ? untrack(() =>
@@ -77,6 +78,7 @@ export function ClientMcp() {
               name: "tui",
               directory,
               headers: client.headers,
+              openSocket: client.transport?.openSocket,
               tools: [
                 {
                   name: "open_terminal",
@@ -92,7 +94,7 @@ export function ClientMcp() {
                   inputSchema: {
                     type: "object",
                     properties: {
-                      text: { type: "string", description: "Text to send to the terminal, e.g. \"ls\\n\" to run ls." },
+                      text: { type: "string", description: 'Text to send to the terminal, e.g. "ls\\n" to run ls.' },
                     },
                     required: ["text"],
                   },

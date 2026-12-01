@@ -56,12 +56,22 @@ export const AppOptions = Schema.Struct({
 })
 export type AppOptions = typeof AppOptions.Type
 
+export const TlsListenerOptions = Schema.Struct({
+  cert: Schema.NonEmptyString,
+  key: Schema.NonEmptyString,
+  ca: Schema.NonEmptyString,
+  passphrase: Schema.optional(Schema.String),
+  url: Schema.NonEmptyString,
+})
+export type TlsListenerOptions = typeof TlsListenerOptions.Type
+
 /** The HTTP listener in front of the application: where it binds, who may call it, and which origins it trusts. */
 export const HttpListenerOptions = Schema.Struct({
   hostname: Schema.optional(Schema.String),
   port: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(65_535))),
   password: Schema.optional(Schema.String),
   cors: Schema.optional(Schema.Array(Schema.String)),
+  tls: Schema.optional(TlsListenerOptions),
 })
 export type HttpListenerOptions = typeof HttpListenerOptions.Type
 

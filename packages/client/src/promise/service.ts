@@ -17,7 +17,7 @@ export { fallback, headers }
 
 /** Discover a healthy, compatible local service without starting one. */
 export async function discover(options: DiscoverOptions = {}) {
-  const found = (await registered(options.file)).service
+  const found = (await registered(options)).service
   if (found?.state !== "ready") return undefined
   if (!found.compatible) return undefined
   if (!matchesVersion(found.version, options)) return undefined
@@ -51,7 +51,7 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
     while (true) {
       if (Date.now() >= deadline)
         throw pool.failure() ?? new Error("Timed out waiting for the background service to start")
-      const registration = await registered(options.file, timing.requestTimeout)
+      const registration = await registered(options, timing.requestTimeout)
       if (registration.timedOut && registration.info !== undefined) {
         timeouts = {
           info: registration.info,
@@ -81,7 +81,9 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
           announce("version-mismatch", service.version)
           if (service.state !== "ready")
             console.warn("Background service is not ready; replacement cannot preserve persistent terminals")
-          await stop({ file: options.file, pty: decision.pty }).catch(() => undefined)
+          await stop({ file: options.file, pty: decision.pty, resolveTransport: options.resolveTransport }).catch(
+            () => undefined,
+          )
           pool.evict(service.info.pid)
         }
       } else {
@@ -105,7 +107,12 @@ export async function stop(options: StopOptions = {}) {
   // Terminal handoff is best-effort; it must never keep the old service running.
   await (
     options.pty === "handoff" && info !== undefined
-      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
+      ? PtyHandoff.prepare(
+          options.file ?? fallback(),
+          info,
+          defaultEnsureTiming.requestTimeout,
+          options.resolveTransport,
+        )
       : PtyHandoff.clear(options.file ?? fallback())
   ).catch((cause: unknown) => console.warn("Failed to prepare persistent terminals for replacement", cause))
   if (info !== undefined) await terminate(info, options, ensureTiming(options))
@@ -121,10 +128,10 @@ async function read(file?: string) {
   }
 }
 
-async function registered(file?: string, timeout?: number) {
-  const info = await read(file)
+async function registered(options: DiscoverOptions, timeout?: number) {
+  const info = await read(options.file)
   if (info === undefined) return { info: undefined, service: undefined, timedOut: false }
-  return { info, ...(await probeResult(info, timeout)) }
+  return { info, ...(await probeResult(info, timeout, options.resolveTransport)) }
 }
 
 function signal(pid: number, name: NodeJS.Signals) {

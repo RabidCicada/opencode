@@ -5,6 +5,8 @@ import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { ClientTlsEndpoint } from "@opencode/core/effect/client-tls/endpoint"
+import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Integration } from "@opencode/core/integration"
 import { McpClient } from "@opencode/core/mcp/client"
 import { McpOAuth } from "@opencode/core/mcp/oauth"
@@ -12,7 +14,9 @@ import { McpTarget } from "@opencode/core/mcp/target"
 import { absurd, Cause, Effect, Exit, ManagedRuntime, Result, type Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { isRecord } from "@opencode/util/record"
+import { withEnv } from "../fixture/env"
 import { hostEnvironmentLayer } from "../fixture/environment"
+import { tlsCertificates } from "../fixture/tls"
 import { tmpdir } from "../fixture/tmpdir"
 
 // OAuth against one configurable server playing the MCP endpoint, its protected resource metadata and its
@@ -23,6 +27,8 @@ const methodID = Integration.MethodID.make("oauth")
 const id = Credential.ID.make("cred_test")
 
 interface Options {
+  readonly tls?: Bun.TLSOptions
+  readonly authorizationServer?: string
   /** Where the resource publishes its metadata: in its 401's header, at a well-known path, or not at all. */
   readonly prm?: "header" | "well-known" | "path" | "none"
   /** What that metadata names as the resource, relative to the origin; `/mcp` by default. */
@@ -98,6 +104,7 @@ const authServer = (options: Options = {}) => {
   }
   const server = Bun.serve({
     port: 0,
+    ...(options.tls ? { tls: options.tls, hostname: "127.0.0.1" } : {}),
     async fetch(request) {
       const url = new URL(request.url)
       const origin = url.origin
@@ -113,7 +120,7 @@ const authServer = (options: Options = {}) => {
       if (prm && url.pathname === prm)
         return Response.json({
           resource: `${origin}${options.resource ?? "/mcp"}${url.search}`,
-          authorization_servers: [origin + as],
+          authorization_servers: [options.authorizationServer ?? origin + as],
         })
       const metadata = {
         issuer: origin + (state.issuer ?? as),
@@ -577,6 +584,87 @@ const connect = (provider: AuthProvider, url: string, config = remote(url, { cli
     ).pipe(Effect.provide(hostEnvironmentLayer), Effect.exit),
   )
 const failure = (exit: Awaited<ReturnType<typeof connect>>) => Exit.isFailure(exit) && Cause.squash(exit.cause)
+
+test("uses separate client identities for the protected resource and OAuth issuer through refresh", async () => {
+  await using directory = await tmpdir()
+  const tls = await Effect.runPromise(tlsCertificates(directory.path))
+  const issuer = authServer({ tls: { ...tls, ca: Bun.file(tls.files.otherCA) } })
+  const resource = authServer({ tls, prm: "header", authorizationServer: issuer.origin, guarded: true })
+  const config = path.join(directory.path, "tls.json")
+  const manifest = {
+    profiles: {
+      resource: { cert_file: tls.files.client, key_file: tls.files.clientKey, ca_file: tls.files.ca },
+      issuer: { cert_file: tls.files.otherClient, key_file: tls.files.otherClientKey, ca_file: tls.files.ca },
+    },
+    mcp: { test: { url: resource.url, profile: "resource" } },
+  }
+  const runtime = instance(path.join(directory.path, "opencode.db"))
+  const profiles = LayerNode.compile(ClientTlsEndpoint.node)
+  const authorize = Effect.fnUntraced(function* () {
+    const tls = yield* ClientTlsEndpoint.Service
+    const url = new URL(resource.url)
+    const selected = { ...target(remote(resource.url)), tls: yield* tls.resolve("test", url) }
+    const login = yield* McpOAuth.authorize({ name: "test", target: selected, integrationID, methodID })
+    const sent = new URL(login.url)
+    expect(sent.origin).toBe(issuer.origin)
+    const redirect = new URL(sent.searchParams.get("redirect_uri") ?? "")
+    redirect.searchParams.set("code", "authorized")
+    redirect.searchParams.set("state", sent.searchParams.get("state") ?? "")
+    yield* login.submit(redirect.href)
+    return { selected, value: yield* login.callback }
+  })
+  try {
+    await Bun.write(config, JSON.stringify(manifest))
+    const unbound = await runtime.runPromise(
+      withEnv({ OPENCODE_TLS_CONFIG: config }, () =>
+        authorize().pipe(Effect.provide(profiles), Effect.scoped, Effect.exit),
+      ),
+    )
+    expect(Exit.isFailure(unbound)).toBe(true)
+    expect(issuer.state.paths).toEqual([])
+
+    await Bun.write(config, JSON.stringify({ ...manifest, outbound: { [issuer.origin]: "issuer" } }))
+    await runtime.runPromise(
+      withEnv({ OPENCODE_TLS_CONFIG: config }, () =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          const signedIn = yield* authorize().pipe(Effect.scoped)
+          expect(signedIn.value.access).toBe("a2")
+          expect(issuer.state.registrations).toHaveLength(1)
+          expect(resource.state.paths).toContain("/prm")
+          const saved = yield* credentials.create({ integrationID, value: signedIn.value })
+          const provider = yield* McpOAuth.connectProvider({
+            server: "test",
+            target: signedIn.selected,
+            credential: saved,
+          })
+          const connection = yield* McpClient.connect({
+            server: "test",
+            target: signedIn.selected,
+            directory: import.meta.dir,
+            authProvider: provider,
+          }).pipe(Effect.provide(hostEnvironmentLayer), Effect.scoped)
+          expect(connection.protocolVersion).toBeDefined()
+          issuer.state.token = issue({ access_token: "a3" })
+          yield* Effect.promise(() => provider.token())
+          yield* Effect.promise(() => unauthorized(provider, resource.url, undefined, true)).pipe(
+            Effect.tap((error) => Effect.sync(() => expect(error).toBeUndefined())),
+          )
+          expect(yield* Effect.promise(() => provider.token())).toBe("a3")
+          expect(issuer.state.tokens.map((body) => body.get("grant_type"))).toEqual([
+            "authorization_code",
+            "refresh_token",
+          ])
+          expect(resource.state.tokens).toEqual([])
+        }).pipe(Effect.provide(profiles)),
+      ),
+    )
+  } finally {
+    await runtime.dispose()
+    await resource.server.stop(true)
+    await issuer.server.stop(true)
+  }
+})
 
 type Processes = Awaited<ReturnType<typeof processes>>
 

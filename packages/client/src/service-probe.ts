@@ -1,6 +1,7 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { DiscoverOptions, Endpoint, Info } from "./service.js"
+import type { ResolveTransport } from "./transport.js"
 import { defaultEnsureTiming } from "./service-timing.js"
 import { matchesVersion } from "./service-version.js"
 
@@ -49,21 +50,40 @@ export function same(left: Info, right: Info) {
   return left.id === right.id && left.version === right.version && left.url === right.url && left.pid === right.pid
 }
 
-/** Ask a registered owner for its health and classify the answer. */
-export async function probeResult(info: Info, timeout = defaultEnsureTiming.requestTimeout) {
-  const endpoint = {
+export async function serviceEndpoint(info: Info, resolveTransport?: ResolveTransport): Promise<Endpoint> {
+  const transport = await resolveTransport?.(info.url)
+  return {
     url: info.url,
     auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
-  } satisfies Endpoint
+    ...(transport ? { transport } : {}),
+  }
+}
+
+/** Ask a registered owner for its health and classify the answer. */
+export async function probeResult(
+  info: Info,
+  timeout = defaultEnsureTiming.requestTimeout,
+  resolveTransport?: ResolveTransport,
+) {
+  const endpoint = await serviceEndpoint(info, resolveTransport)
+  const url = new URL("/api/info", info.url)
   const signal = AbortSignal.timeout(timeout)
-  const result = await fetch(new URL("/api/info", info.url), { headers: headers(endpoint), signal })
+  const result = await (endpoint.transport?.fetch ?? fetch)(url, { headers: headers(endpoint), signal })
     .then(async (response) => ({
       response,
       body: response.status === 404 ? undefined : ((await response.json()) as unknown),
     }))
     .catch(() => undefined)
-  if (result === undefined) return { service: undefined, timedOut: signal.aborted }
+  if (result === undefined) {
+    if (url.protocol === "https:" && running(info.pid))
+      throw new Error(`Could not verify the running HTTPS background service at ${url.origin}. Check its TLS profile.`)
+    return { service: undefined, timedOut: signal.aborted }
+  }
   const response = result.response
+  const serverInfo = decodeInfo(result.body)
+  const verified = serverInfo?.pid === info.pid && (info.version === undefined || serverInfo.version === info.version)
+  if (!verified && url.protocol === "https:" && running(info.pid))
+    throw new Error(`Could not authenticate the running HTTPS background service at ${url.origin}.`)
   // A missing health endpoint identifies protocol incompatibility, not an older
   // version. Only an unmet version requirement lets ensure replace this owner.
   if (response.status === 404)
@@ -77,10 +97,7 @@ export async function probeResult(info: Info, timeout = defaultEnsureTiming.requ
       } satisfies LocalService,
       timedOut: false,
     }
-  const serverInfo = decodeInfo(result.body)
-  if (serverInfo === undefined) return { service: undefined, timedOut: false }
-  if (serverInfo.pid !== info.pid) return { service: undefined, timedOut: false }
-  if (info.version !== undefined && serverInfo.version !== info.version) return { service: undefined, timedOut: false }
+  if (!verified) return { service: undefined, timedOut: false }
   return {
     service: {
       info,
@@ -90,6 +107,15 @@ export async function probeResult(info: Info, timeout = defaultEnsureTiming.requ
       compatible: true,
     } satisfies LocalService,
     timedOut: false,
+  }
+}
+
+function running(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (cause) {
+    return cause instanceof Error && "code" in cause && cause.code === "EPERM"
   }
 }
 

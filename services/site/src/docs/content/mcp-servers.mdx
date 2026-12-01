@@ -178,7 +178,7 @@ Use configuration for other options. Store secrets in environment variables rath
 | `protocol` | No | `auto` (default), `legacy`, or `2026-07-28`. See [Protocol version](#protocol-version). |
 | `pool` | No | Share one connection across directories. Defaults to `false`. See [Shared connections](#shared-connections). |
 
-Use `oauth: false` only when the server exclusively uses an API key or another header credential:
+Use `oauth: false` for servers that authenticate with an API key, another header credential, or a client certificate:
 
 ```jsonc
 {
@@ -188,6 +188,53 @@ Use `oauth: false` only when the server exclusively uses an API key or another h
   "headers": { "Authorization": "Bearer {env:MCP_API_KEY}" },
 }
 ```
+
+## Mutual TLS
+
+OpenCode can present a client certificate to a remote MCP server over Streamable HTTP on Bun and Node. Set
+`OPENCODE_TLS_CONFIG` in the **OpenCode backend's** environment to the path of a private JSON file. Bind the MCP server's
+configured name and exact HTTPS URL to a certificate profile in that file. Set `oauth: false` when the server uses only
+the TLS identity or a configured HTTP header.
+
+```json title="tls.json"
+{
+  "profiles": {
+    "inventory-client": {
+      "cert_file": "./inventory-client.pem",
+      "key_file": "./inventory-client.key",
+      "ca_file": "./company-ca.pem"
+    }
+  },
+  "mcp": {
+    "inventory": {
+      "url": "https://inventory.example.com/mcp",
+      "profile": "inventory-client"
+    }
+  }
+}
+```
+
+Paths are relative to `tls.json`. `cert_file` contains the PEM client certificate and any intermediates.
+Set `passphrase_env` to the name of a backend environment variable when using an encrypted private key.
+When supplied, `ca_file` provides the server trust roots for this connection. Otherwise OpenCode uses the runtime
+trust store. Set the MCP URL directly to its final endpoint because certificate-bearing requests reject redirects.
+
+For MCP OAuth, keep `oauth` enabled. The MCP identity also covers OAuth discovery at the resource origin. If the
+authorization server uses a separate origin and requires a client certificate, list that origin in `outbound` and
+choose its profile explicitly. Repeat the binding for each separate HTTPS origin hosting metadata, registration,
+or token endpoints. Browser consent still uses the browser's own TLS settings.
+
+```json title="outbound section of tls.json"
+{
+  "outbound": {
+    "https://login.example.com": "oauth-client"
+  }
+}
+```
+
+Restart the OpenCode backend after changing the manifest or rotating certificate files. In the TUI, open `/mcps`
+to see the connection. In the web app, open **Session details → MCP**. A connected server's tools are available to
+the agent in that session.
 
 ## OAuth
 

@@ -138,14 +138,13 @@ pub(crate) fn signal(pid: u32, signal: Signal) {
     }
 }
 
-/// Whether `pid` exists (`process.kill(pid, 0)`; any error counts as gone, but on Windows a process this user may
-/// not open counts as alive).
+/// Whether `pid` exists. A process this user lacks permission to signal counts as alive.
 pub(crate) fn running(pid: u32) -> bool {
     #[cfg(unix)]
     return i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
-        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
+        .is_some_and(|pid| matches!(rustix::process::test_kill_process(pid), Ok(()) | Err(rustix::io::Errno::PERM)));
     #[cfg(windows)]
     return opencode_util::win::process_alive(pid);
 }
